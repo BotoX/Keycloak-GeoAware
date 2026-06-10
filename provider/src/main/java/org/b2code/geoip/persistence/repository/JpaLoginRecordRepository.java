@@ -160,6 +160,7 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
         return em()
                 .createNamedQuery(LoginRecordEntity.Q_LOCATIONS_IN_BBOX, LoginRecordEntity.class)
                 .setParameter("userId", userId)
+                .setParameter("countryIsoCode", location.getCountryIsoCode())
                 .setParameter("minLat", bbox.getMinLatitude())
                 .setParameter("maxLat", bbox.getMaxLatitude())
                 .setParameter("minLon", bbox.getMinLongitude())

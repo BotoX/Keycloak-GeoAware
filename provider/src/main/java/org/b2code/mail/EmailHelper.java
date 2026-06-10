@@ -43,13 +43,14 @@ public class EmailHelper {
 
     private static Map<String, Object> getGeoIpParams(GeoIpInfo geoIpInfo) {
         if (geoIpInfo == null) {
-            return Map.of("city", "?", "country", "?", "date", new Date(Time.currentTimeMillis()), "ip", "?");
+            return Map.of("city", "?", "country", "?", "date", new Date(Time.currentTimeMillis()), "ip", "?", "accuracyRadius", "?");
         }
         Map<String, Object> geoIpParams = new HashMap<>();
         geoIpParams.put("city", geoIpInfo.getCity() != null ? geoIpInfo.getCity() : "?");
         geoIpParams.put("country", geoIpInfo.getCountry() != null ? geoIpInfo.getCountry() : "?");
         geoIpParams.put("date", new Date(Time.currentTimeMillis()));
         geoIpParams.put("ip", geoIpInfo.getIp());
+        geoIpParams.put("accuracyRadius", geoIpInfo.getAccuracyRadius());
         return geoIpParams;
     }
 

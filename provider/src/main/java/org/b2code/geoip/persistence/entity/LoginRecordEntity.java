@@ -47,7 +47,7 @@ import java.time.Instant;
         ),
         @NamedQuery(
                 name = LoginRecordEntity.Q_LOCATIONS_IN_BBOX,
-                query = "SELECT r FROM LoginRecordEntity r WHERE r.userId = :userId AND r.geoIpInfo IS NOT NULL AND r.geoIpInfo.latitude BETWEEN :minLat AND :maxLat AND r.geoIpInfo.longitude BETWEEN :minLon AND :maxLon ORDER BY r.time DESC"
+                query = "SELECT r FROM LoginRecordEntity r WHERE r.userId = :userId AND r.geoIpInfo IS NOT NULL AND r.geoIpInfo.countryIsoCode = :countryIsoCode AND r.geoIpInfo.latitude BETWEEN :minLat AND :maxLat AND r.geoIpInfo.longitude BETWEEN :minLon AND :maxLon ORDER BY r.time DESC"
         )
 })
 @Table(
@@ -56,7 +56,7 @@ import java.time.Instant;
                 @Index(name = "idx_login_record_userid", columnList = "USER_ID"),
                 @Index(name = "idx_login_record_ip_time", columnList = "IP_ADDRESS,TIMESTAMP"),
                 @Index(name = "idx_login_record_time", columnList = "TIMESTAMP"),
-                @Index(name = "idx_login_record_user_lat_lon_time", columnList = "USER_ID,LATITUDE,LONGITUDE,TIMESTAMP")
+                @Index(name = "idx_login_record_user_iso_lat_lon_time", columnList = "USER_ID,COUNTRY_ISO_CODE,LATITUDE,LONGITUDE,TIMESTAMP")
         }
 )
 public class LoginRecordEntity {

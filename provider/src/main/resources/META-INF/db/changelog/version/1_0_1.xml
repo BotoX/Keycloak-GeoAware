@@ -7,13 +7,13 @@
 
     <changeSet id="rename-device-condition" author="BenLad17">
         <sql>
-            UPDATE authenticator_config_entry
-            SET value = 'On device change'
-            WHERE name = 'condition'
-              AND value = 'Device changed'
-              AND authenticator_id IN (SELECT auth_config
-                                       FROM authentication_execution
-                                       WHERE authenticator = 'geoaware-device')
+            UPDATE AUTHENTICATOR_CONFIG_ENTRY
+            SET VALUE = 'On device change'
+            WHERE NAME = 'condition'
+              AND VALUE = 'Device changed'
+              AND AUTHENTICATOR_ID IN (SELECT AUTH_CONFIG
+                                       FROM AUTHENTICATION_EXECUTION
+                                       WHERE AUTHENTICATOR = 'geoaware-device')
         </sql>
     </changeSet>
 </databaseChangeLog>
