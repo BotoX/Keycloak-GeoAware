@@ -17,28 +17,19 @@ public class GeoIpInfo {
     @Column(name = "IP_ADDRESS", length = 45, nullable = false)
     private String ip;
 
-    @Column(name = "CITY", length = 100)
-    private String city;
-
-    @Column(name = "POSTAL_CODE", length = 20)
-    private String postalCode;
+    @Column(name = "COUNTRY_CODE", length = 2)
+    private String countryCode;
 
     @Column(name = "COUNTRY", length = 100)
     private String country;
 
-    @Column(name = "COUNTRY_ISO_CODE", length = 2)
-    private String countryIsoCode;
+    @Column(name = "ASN", length = 8)
+    private String asn;
 
-    @Column(name = "CONTINENT", length = 20)
-    private String continent;
+    @Column(name = "AS_DOMAIN", length = 100)
+    private String as_domain;
 
-    @Column(name = "LATITUDE", precision = 10)
-    private Double latitude;
-
-    @Column(name = "LONGITUDE", precision = 10)
-    private Double longitude;
-
-    @Column(name = "ACCURACY_RADIUS")
-    private Integer accuracyRadius;
+    @Column(name = "AS_NAME", length = 100)
+    private String as_name;
 
 }

@@ -9,18 +9,11 @@ import org.keycloak.models.KeycloakSessionFactory;
 @AutoService(LoginRecordRepositoryFactory.class)
 public class JpaLoginRecordRepositoryFactory extends ServerInfoAwareFactory implements LoginRecordRepositoryFactory {
 
-    private static final String COMPARE_LIMIT_CONFIG_PARAM = "compareLimit";
-    private static final int COMPARE_LIMIT_DEFAULT = 100;
-
     private Config.Scope config;
 
     @Override
     public LoginRecordRepository create(KeycloakSession session) {
-        return new JpaLoginRecordRepository(session, getCompareLimit());
-    }
-
-    private int getCompareLimit() {
-        return config.getInt(COMPARE_LIMIT_CONFIG_PARAM, COMPARE_LIMIT_DEFAULT);
+        return new JpaLoginRecordRepository(session);
     }
 
     @Override

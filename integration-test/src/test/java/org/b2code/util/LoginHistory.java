@@ -53,14 +53,11 @@ public class LoginHistory implements AutoCloseable {
                                 .build();
                         GeoIpInfo geoIpInfo = GeoIpInfo.builder()
                                 .ip(rs.getString("IP_ADDRESS"))
-                                .city(rs.getString("CITY"))
-                                .postalCode(rs.getString("POSTAL_CODE"))
+                                .countryCode(rs.getString("COUNTRY_CODE"))
                                 .country(rs.getString("COUNTRY"))
-                                .countryIsoCode(rs.getString("COUNTRY_ISO_CODE"))
-                                .continent(rs.getString("CONTINENT"))
-                                .latitude((Double) rs.getObject("LATITUDE"))
-                                .longitude((Double) rs.getObject("LONGITUDE"))
-                                .accuracyRadius((Integer) rs.getObject("ACCURACY_RADIUS"))
+                                .asn(rs.getString("ASN"))
+                                .as_domain(rs.getString("AS_DOMAIN"))
+                                .as_name(rs.getString("AS_NAME"))
                                 .build();
 
                         LoginRecordEntity entity = LoginRecordEntity.builder()

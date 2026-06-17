@@ -19,19 +19,16 @@
             <column name="DEVICE_OS" type="VARCHAR(50)"/>
             <column name="DEVICE_OS_VERSION" type="VARCHAR(20)"/>
             <column name="DEVICE_BROWSER" type="VARCHAR(50)"/>
-            <column name="DEVICE_TYPE" type="VARCHAR(30)"/>
+            <column name="DEVICE_TYPE" type="VARCHAR(100)"/>
             <column name="DEVICE_IS_MOBILE" type="BOOLEAN"/>
             <column name="IP_ADDRESS" type="VARCHAR(45)">
                 <constraints nullable="false"/>
             </column>
-            <column name="CITY" type="VARCHAR(100)"/>
-            <column name="POSTAL_CODE" type="VARCHAR(20)"/>
+            <column name="COUNTRY_CODE" type="VARCHAR(2)"/>
             <column name="COUNTRY" type="VARCHAR(100)"/>
-            <column name="COUNTRY_ISO_CODE" type="VARCHAR(2)"/>
-            <column name="CONTINENT" type="VARCHAR(20)"/>
-            <column name="LATITUDE" type="DOUBLE"/>
-            <column name="LONGITUDE" type="DOUBLE"/>
-            <column name="ACCURACY_RADIUS" type="INT"/>
+            <column name="ASN" type="VARCHAR(8)"/>
+            <column name="AS_DOMAIN" type="VARCHAR(100)"/>
+            <column name="AS_NAME" type="VARCHAR(100)"/>
         </createTable>
     </changeSet>
     <changeSet id="init-geoip-login-record-table-index-userid" author="BenLad17">
@@ -51,11 +48,9 @@
         </createIndex>
     </changeSet>
     <changeSet id="init-geoip-login-record-table-userid-lat-lon-time" author="BenLad17">
-        <createIndex indexName="idx_login_record_user_lat_lon_time" tableName="geoaware_login_record">
+        <createIndex indexName="idx_login_record_user_countrycode" tableName="geoaware_login_record">
             <column name="USER_ID"/>
-            <column name="LATITUDE"/>
-            <column name="LONGITUDE"/>
-            <column name="TIMESTAMP"/>
+            <column name="COUNTRY_CODE"/>
         </createIndex>
     </changeSet>
 </databaseChangeLog>

@@ -4,8 +4,6 @@ import jakarta.persistence.EntityManager;
 import jakarta.persistence.TypedQuery;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.jbosslog.JBossLog;
-import org.b2code.geoip.helper.BoundingBox;
-import org.b2code.geoip.helper.GeoCalculator;
 import org.b2code.geoip.persistence.entity.Device;
 import org.b2code.geoip.persistence.entity.GeoIpInfo;
 import org.b2code.geoip.persistence.entity.LoginRecordEntity;
@@ -19,7 +17,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 
 @JBossLog
@@ -27,7 +24,6 @@ import java.util.Optional;
 public class JpaLoginRecordRepository implements LoginRecordRepository {
 
     private final KeycloakSession session;
-    private final int compareLimit;
 
     private EntityManager em() {
         return session.getProvider(JpaConnectionProvider.class).getEntityManager();
@@ -151,26 +147,13 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
             return false;
         }
 
-        BoundingBox bbox = GeoCalculator.calculateBoundingBox(
-                location.getLatitude(),
-                location.getLongitude(),
-                location.getAccuracyRadius()
-        );
-
-        return em()
-                .createNamedQuery(LoginRecordEntity.Q_LOCATIONS_IN_BBOX, LoginRecordEntity.class)
+        TypedQuery<Boolean> q = em()
+                .createNamedQuery(LoginRecordEntity.Q_HAS_COUNTRY, Boolean.class)
                 .setParameter("userId", userId)
-                .setParameter("countryIsoCode", location.getCountryIsoCode())
-                .setParameter("minLat", bbox.getMinLatitude())
-                .setParameter("maxLat", bbox.getMaxLatitude())
-                .setParameter("minLon", bbox.getMinLongitude())
-                .setParameter("maxLon", bbox.getMaxLongitude())
-                .setHint(AvailableHints.HINT_READ_ONLY, true)
-                .setMaxResults(compareLimit)
-                .getResultStream()
-                .map(LoginRecordEntity::getGeoIpInfo)
-                .filter(Objects::nonNull)
-                .anyMatch(info -> GeoCalculator.circlesOverlap(location, info));
+                .setParameter("countryCode", location.getCountryCode())
+                .setHint(AvailableHints.HINT_READ_ONLY, true);
+        Boolean result = q.getSingleResult();
+        return Boolean.TRUE.equals(result);
     }
 
     @Override

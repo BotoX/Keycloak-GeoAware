@@ -46,11 +46,13 @@ public class EmailHelper {
             return Map.of("city", "?", "country", "?", "date", new Date(Time.currentTimeMillis()), "ip", "?", "accuracyRadius", "?");
         }
         Map<String, Object> geoIpParams = new HashMap<>();
-        geoIpParams.put("city", geoIpInfo.getCity() != null ? geoIpInfo.getCity() : "?");
         geoIpParams.put("country", geoIpInfo.getCountry() != null ? geoIpInfo.getCountry() : "?");
+        geoIpParams.put("country_code", geoIpInfo.getCountryCode() != null ? geoIpInfo.getCountryCode() : "?");
+        geoIpParams.put("asn", geoIpInfo.getAsn() != null ? geoIpInfo.getAsn() : "?");
+        geoIpParams.put("as_domain", geoIpInfo.getAs_domain() != null ? geoIpInfo.getAs_domain() : "?");
+        geoIpParams.put("as_name", geoIpInfo.getAs_name() != null ? geoIpInfo.getAs_name() : "?");
         geoIpParams.put("date", new Date(Time.currentTimeMillis()));
         geoIpParams.put("ip", geoIpInfo.getIp());
-        geoIpParams.put("accuracyRadius", geoIpInfo.getAccuracyRadius());
         return geoIpParams;
     }
 

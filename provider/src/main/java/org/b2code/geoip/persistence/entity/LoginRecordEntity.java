@@ -46,8 +46,8 @@ import java.time.Instant;
                 query = "SELECT CASE WHEN EXISTS (SELECT 1 FROM LoginRecordEntity l WHERE l.userId = :userId AND l.device.os = :os AND l.device.osVersion = :osVersion AND l.device.browser = :browser) THEN true ELSE false END"
         ),
         @NamedQuery(
-                name = LoginRecordEntity.Q_LOCATIONS_IN_BBOX,
-                query = "SELECT r FROM LoginRecordEntity r WHERE r.userId = :userId AND r.geoIpInfo IS NOT NULL AND r.geoIpInfo.countryIsoCode = :countryIsoCode AND r.geoIpInfo.latitude BETWEEN :minLat AND :maxLat AND r.geoIpInfo.longitude BETWEEN :minLon AND :maxLon ORDER BY r.time DESC"
+                name = LoginRecordEntity.Q_HAS_COUNTRY,
+                query = "SELECT CASE WHEN EXISTS (SELECT 1 FROM LoginRecordEntity r WHERE r.userId = :userId AND r.geoIpInfo IS NOT NULL AND r.geoIpInfo.countryCode = :countryCode) THEN true ELSE false END"
         )
 })
 @Table(
@@ -56,7 +56,7 @@ import java.time.Instant;
                 @Index(name = "idx_login_record_userid", columnList = "USER_ID"),
                 @Index(name = "idx_login_record_ip_time", columnList = "IP_ADDRESS,TIMESTAMP"),
                 @Index(name = "idx_login_record_time", columnList = "TIMESTAMP"),
-                @Index(name = "idx_login_record_user_iso_lat_lon_time", columnList = "USER_ID,COUNTRY_ISO_CODE,LATITUDE,LONGITUDE,TIMESTAMP")
+                @Index(name = "idx_login_record_user_countrycode", columnList = "USER_ID,COUNTRY_CODE")
         }
 )
 public class LoginRecordEntity {
@@ -68,7 +68,7 @@ public class LoginRecordEntity {
     public static final String Q_DELETE_BY_REALM = "geoaware_deleteLoginRecordsByRealmId";
     public static final String Q_CLEANUP = "geoaware_cleanupOldLoginRecords";
     public static final String Q_HAS_DEVICE = "geoaware_hasDeviceBeenUsed";
-    public static final String Q_LOCATIONS_IN_BBOX = "geoaware_findLocationsInBoundingBox";
+    public static final String Q_HAS_COUNTRY = "geoaware_hasCountryBeenUsed";
 
     @Id
     @Column(name = "ID", length = 36, nullable = false)

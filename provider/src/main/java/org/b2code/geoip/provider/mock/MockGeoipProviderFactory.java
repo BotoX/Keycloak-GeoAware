@@ -6,10 +6,7 @@ import org.b2code.PluginConstants;
 import org.b2code.ServerInfoAwareFactory;
 import org.b2code.geoip.provider.GeoIpProvider;
 import org.b2code.geoip.provider.GeoIpProviderFactory;
-import org.b2code.geoip.provider.ipinfo.IpInfoProviderFactory;
-import org.b2code.geoip.provider.maxmind.MaxmindFileAutodownloadProviderFactory;
-import org.b2code.geoip.provider.maxmind.MaxmindFileProviderFactory;
-import org.b2code.geoip.provider.maxmind.MaxmindWebServiceProviderFactory;
+import org.b2code.geoip.provider.ipinfo.IpInfoFileProviderFactory;
 import org.keycloak.Config;
 import org.keycloak.models.KeycloakContext;
 import org.keycloak.models.KeycloakSession;
@@ -57,17 +54,8 @@ public class MockGeoipProviderFactory extends ServerInfoAwareFactory implements 
 
     private GeoIpProviderFactory getProviderFactory(String name) {
         switch (name) {
-            case MaxmindFileProviderFactory.PROVIDER_ID -> {
-                return new MaxmindFileProviderFactory();
-            }
-            case MaxmindWebServiceProviderFactory.PROVIDER_ID -> {
-                return new MaxmindWebServiceProviderFactory();
-            }
-            case MaxmindFileAutodownloadProviderFactory.PROVIDER_ID -> {
-                return new MaxmindFileAutodownloadProviderFactory();
-            }
-            case IpInfoProviderFactory.PROVIDER_ID -> {
-                return new IpInfoProviderFactory();
+            case IpInfoFileProviderFactory.PROVIDER_ID -> {
+                return new IpInfoFileProviderFactory();
             }
             default -> {
                 log.warn("Unknown GeoIP provider factory: " + name);
