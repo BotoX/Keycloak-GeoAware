@@ -38,6 +38,20 @@ spi-geoaware-login-history--jpa--cleanup-interval-minutes=5
 
 To enable the **GeoAware** tab UI inside the Admin Console on Keycloak 26.8.x, select **`geoaware-admin`** as the **Admin theme** (under Realm Settings → Themes on the realm admins log into, typically `master`).
 
+## Automatic IPinfo Lite Database Updates (`systemd`)
+Ready-to-use `systemd` units and an atomic update script live under `systemd/`:
+```bash
+sudo install -m 0755 systemd/update-ipinfo-lite.sh /usr/local/sbin/update-ipinfo-lite.sh
+sudo install -m 0644 systemd/ipinfo-lite-update.service systemd/ipinfo-lite-update.timer /etc/systemd/system/
+sudo install -m 0600 systemd/ipinfo-update.env.example /etc/ipinfo-update.env
+sudo "$EDITOR" /etc/ipinfo-update.env   # set IPINFO_TOKEN
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now ipinfo-lite-update.timer
+sudo systemctl start ipinfo-lite-update.service
+```
+The script uses `ETag` conditional requests, validates the MMDB metadata marker before replacing `/var/lib/GeoIP/ipinfo_lite.mmdb` atomically, and passes the token to `curl` via stdin so it never appears in process listings. GeoAware hot-reloads the updated file in memory automatically (default check interval: 5 minutes).
+
 ## One-Shot Migration from v1 (`geoaware_login_record`)
 Run `migration/migrate-v1-to-v2.sql` once against your MariaDB database before starting Keycloak with the v2 JAR:
 ```bash
