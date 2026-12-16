@@ -336,6 +336,32 @@ const FILTER_LABELS = {
 };
 
 const KC_EVENT_MATCH_WINDOW_MS = 3000;
+const KC_PAGE_SIZE_STORAGE_KEY = "pageSize";
+const DEFAULT_PAGE_SIZE = 20;
+const PAGE_SIZE_OPTIONS = [10, 20, 50, 100];
+
+function readStoredPageSize() {
+  try {
+    const raw = window.localStorage.getItem(KC_PAGE_SIZE_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed = Number(JSON.parse(raw));
+      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 100) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore storage access or parse errors
+  }
+  return DEFAULT_PAGE_SIZE;
+}
+
+function writeStoredPageSize(size) {
+  try {
+    window.localStorage.setItem(KC_PAGE_SIZE_STORAGE_KEY, JSON.stringify(size));
+  } catch {
+    // Ignore storage quota or access errors
+  }
+}
 
 const DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
   year: "numeric",
@@ -359,7 +385,7 @@ class GeoAwareUserLoginsElement extends HTMLElement {
     this._items = [];
     this._total = 0;
     this._first = 0;
-    this._max = 10;
+    this._max = readStoredPageSize();
     this._loading = false;
     this._error = null;
     this._dropdownOpen = false;
@@ -381,6 +407,20 @@ class GeoAwareUserLoginsElement extends HTMLElement {
       if (this._dropdownOpen && !this.querySelector(".ga-dropdown-wrap")?.contains(e.target)) {
         this._dropdownOpen = false;
         this._render();
+      }
+    };
+
+    this._onStorage = (e) => {
+      if (e.storageArea === window.localStorage && (e.key === null || e.key === KC_PAGE_SIZE_STORAGE_KEY)) {
+        const nextMax = readStoredPageSize();
+        if (nextMax !== this._max) {
+          this._max = nextMax;
+          this._first = 0;
+          this._expandedIds.clear();
+          if (this.isConnected && this._realm && this._userId) {
+            this._fetchLogins();
+          }
+        }
       }
     };
   }
@@ -414,7 +454,9 @@ class GeoAwareUserLoginsElement extends HTMLElement {
 
   connectedCallback() {
     ensureStyles();
+    this._max = readStoredPageSize();
     document.addEventListener("click", this._onDocumentClick);
+    window.addEventListener("storage", this._onStorage);
     if (!this._realm) this._realm = this.getAttribute("realm") || "";
     if (!this._userId) this._userId = this.getAttribute("user-id") || "";
     this._render();
@@ -425,6 +467,7 @@ class GeoAwareUserLoginsElement extends HTMLElement {
 
   disconnectedCallback() {
     document.removeEventListener("click", this._onDocumentClick);
+    window.removeEventListener("storage", this._onStorage);
   }
 
   async _fetchLogins() {
@@ -520,6 +563,7 @@ class GeoAwareUserLoginsElement extends HTMLElement {
 
   _setPageSize(newMax) {
     this._max = newMax;
+    writeStoredPageSize(newMax);
     this._first = 0;
     this._expandedIds.clear();
     this._fetchLogins();
@@ -681,7 +725,10 @@ class GeoAwareUserLoginsElement extends HTMLElement {
         className: "ga-select",
         "aria-label": "Items per page",
         onChange: (e) => this._setPageSize(Number(e.target.value)),
-      }, ...[10, 20, 50, 100].map((size) => {
+      }, ...(PAGE_SIZE_OPTIONS.includes(this._max)
+        ? PAGE_SIZE_OPTIONS
+        : [...PAGE_SIZE_OPTIONS, this._max].sort((a, b) => a - b)
+      ).map((size) => {
         const opt = h("option", { value: String(size) }, `${size} / page`);
         if (size === this._max) opt.selected = true;
         return opt;

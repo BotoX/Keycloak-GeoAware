@@ -21,7 +21,7 @@ import java.util.List;
 @RequiredArgsConstructor
 public class GeoAwareAdminResource {
 
-    public static final int DEFAULT_MAX = 10;
+    public static final int DEFAULT_MAX = 20;
     public static final int MAX_PAGE_SIZE = 100;
 
     private final KeycloakSession session;
@@ -41,7 +41,7 @@ public class GeoAwareAdminResource {
             @QueryParam("search") String search,
             @QueryParam("emailSent") Boolean emailSent,
             @QueryParam("first") @DefaultValue("0") int first,
-            @QueryParam("max") @DefaultValue("10") int max
+            @QueryParam("max") @DefaultValue("20") int max
     ) {
         UserModel user = session.users().getUserById(realm, userId);
         if (user == null) {
@@ -66,7 +66,7 @@ public class GeoAwareAdminResource {
             @QueryParam("search") String search,
             @QueryParam("emailSent") Boolean emailSent,
             @QueryParam("first") @DefaultValue("0") int first,
-            @QueryParam("max") @DefaultValue("10") int max
+            @QueryParam("max") @DefaultValue("20") int max
     ) {
         auth.users().requireView();
 
