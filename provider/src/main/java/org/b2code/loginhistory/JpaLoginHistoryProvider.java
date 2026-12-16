@@ -1,97 +1,122 @@
 package org.b2code.loginhistory;
 
+import jakarta.persistence.EntityExistsException;
+import jakarta.persistence.PessimisticLockException;
 import lombok.extern.jbosslog.JBossLog;
-import org.b2code.geoip.persistence.entity.Device;
-import org.b2code.geoip.persistence.entity.GeoIpInfo;
-import org.b2code.geoip.persistence.entity.LoginRecordEntity;
-import org.b2code.geoip.persistence.repository.LoginRecordRepository;
-import org.b2code.geoip.provider.GeoIpProvider;
-import org.keycloak.device.DeviceRepresentationProvider;
+import org.b2code.geoip.GeoIpInfo;
+import org.b2code.geoip.GeoIpProvider;
+import org.b2code.persistence.repository.LoginRecordRepository;
+import org.hibernate.exception.ConstraintViolationException;
+import org.hibernate.exception.LockAcquisitionException;
 import org.keycloak.events.Event;
 import org.keycloak.models.KeycloakSession;
+import org.keycloak.models.ModelDuplicateException;
+import org.keycloak.models.RealmModel;
 import org.keycloak.models.utils.KeycloakModelUtils;
 import org.keycloak.representations.account.DeviceRepresentation;
 import org.keycloak.sessions.AuthenticationSessionModel;
 
+import java.sql.SQLException;
+import java.sql.SQLIntegrityConstraintViolationException;
+import java.sql.SQLTransactionRollbackException;
 import java.time.Instant;
-import java.util.Optional;
 
 @JBossLog
 public class JpaLoginHistoryProvider implements LoginHistoryProvider {
 
+    static final int MAX_RECORD_ATTEMPTS = 3;
+
     private final KeycloakSession session;
-    private final DeviceRepresentationProvider deviceRepresentationProvider;
-    private final GeoIpProvider geoipProvider;
+    private final GeoIpProvider geoIpProvider;
     private final LoginRecordRepository loginRecordRepository;
 
     public JpaLoginHistoryProvider(KeycloakSession session) {
-        log.tracef("Creating new %s", JpaLoginHistoryProvider.class.getSimpleName());
         this.session = session;
-        this.deviceRepresentationProvider = session.getProvider(DeviceRepresentationProvider.class);
-        this.geoipProvider = session.getProvider(GeoIpProvider.class);
+        this.geoIpProvider = session.getProvider(GeoIpProvider.class);
         this.loginRecordRepository = session.getProvider(LoginRecordRepository.class);
         checkEventListenerConfigured();
     }
 
     @Override
-    public void track(DeviceRepresentation device, Event event) {
-        LoginRecordEntity newRecord = generateRecord(device, event);
-        KeycloakModelUtils.runJobInTransaction(session.getKeycloakSessionFactory(), sessionWithTransaction -> {
-            sessionWithTransaction.getProvider(LoginRecordRepository.class).create(newRecord);
-            log.debug("Successfully tracked login");
-        });
+    public void track(DeviceRepresentation device, String rawUserAgent, Event event, boolean emailSent) {
+        if (event == null || event.getUserId() == null) {
+            return;
+        }
+        GeoIpInfo geoIpInfo = geoIpProvider.getIpInfo(event.getIpAddress());
+        Instant timestamp = Instant.ofEpochMilli(event.getTime());
+
+        for (int attempt = 1; attempt <= MAX_RECORD_ATTEMPTS; attempt++) {
+            try {
+                KeycloakModelUtils.runJobInTransaction(session.getKeycloakSessionFactory(), txSession -> {
+                    txSession.getProvider(LoginRecordRepository.class)
+                            .recordLogin(event.getUserId(), timestamp, geoIpInfo, device, rawUserAgent, emailSent);
+                    log.debugf("Tracked login for user %s from %s (%s, emailSent=%s)",
+                            event.getUserId(), geoIpInfo.ip(), geoIpInfo.countryCode(), emailSent);
+                });
+                return;
+            } catch (RuntimeException e) {
+                if (attempt < MAX_RECORD_ATTEMPTS && isRetryableConcurrencyError(e)) {
+                    log.debugf("Concurrent lookup insert while tracking login for user %s (attempt %d/%d), retrying",
+                            event.getUserId(), attempt, MAX_RECORD_ATTEMPTS);
+                    continue;
+                }
+                throw e;
+            }
+        }
     }
 
-    @Override
-    public boolean isKnownIp() {
-        String ip = session.getContext().getConnection().getRemoteAddr();
-        return loginRecordRepository.isKnownIp(getAuthenticatedUserId(), ip);
-    }
-
-    @Override
-    public boolean isUnknownDevice() {
-        DeviceRepresentation deviceRep = deviceRepresentationProvider.deviceRepresentation();
-        Device device = Device.fromDeviceRepresentation(deviceRep);
-        return !loginRecordRepository.hasDeviceBeenUsed(getAuthenticatedUserId(), device);
+    static boolean isRetryableConcurrencyError(Throwable throwable) {
+        Throwable current = throwable;
+        for (int depth = 0; current != null && depth < 16; depth++) {
+            if (current instanceof ConstraintViolationException
+                    || current instanceof LockAcquisitionException
+                    || current instanceof EntityExistsException
+                    || current instanceof PessimisticLockException
+                    || current instanceof ModelDuplicateException
+                    || current instanceof SQLIntegrityConstraintViolationException
+                    || current instanceof SQLTransactionRollbackException) {
+                return true;
+            }
+            if (current instanceof SQLException sqlEx) {
+                String state = sqlEx.getSQLState();
+                if (state != null && (state.startsWith("23") || "40001".equals(state))) {
+                    return true;
+                }
+            }
+            current = current.getCause();
+        }
+        return false;
     }
 
     @Override
     public boolean isUnknownLocation() {
+        String userId = getAuthenticatedUserId();
+        if (userId == null) {
+            return false;
+        }
         String ip = session.getContext().getConnection().getRemoteAddr();
-        GeoIpInfo ipInfo = geoipProvider.getIpInfo(ip);
-        return !loginRecordRepository.hasLocationBeenUsed(getAuthenticatedUserId(), ipInfo);
-    }
-
-    @Override
-    public Optional<LoginRecordEntity> getLastLogin() {
-        return loginRecordRepository.findLatestByUserId(getAuthenticatedUserId());
-    }
-
-    private LoginRecordEntity generateRecord(DeviceRepresentation deviceRep, Event event) {
-        String ip = event.getIpAddress();
-        Device device = Device.fromDeviceRepresentation(deviceRep);
-
-        GeoIpInfo geoIpInfo = geoipProvider.getIpInfo(ip);
-        return LoginRecordEntity.builder()
-                .geoIpInfo(geoIpInfo)
-                .device(device)
-                .time(Instant.ofEpochMilli(event.getTime()))
-                .userId(event.getUserId())
-                .build();
+        GeoIpInfo geoIpInfo = geoIpProvider.getIpInfo(ip);
+        return !loginRecordRepository.hasCountryBeenUsed(userId, geoIpInfo.countryCode());
     }
 
     private String getAuthenticatedUserId() {
         AuthenticationSessionModel authSession = session.getContext().getAuthenticationSession();
-        if (authSession != null) {
+        if (authSession != null && authSession.getAuthenticatedUser() != null) {
             return authSession.getAuthenticatedUser().getId();
         }
         return null;
     }
 
     private void checkEventListenerConfigured() {
-        boolean eventListenerConfigured = session.getContext().getRealm().getEventsListenersStream().anyMatch(el -> el.equals(LoginTrackerEventListenerProviderFactory.ID));
-        if (!eventListenerConfigured) {
-            log.errorf("The '%s' event listener is not configured for realm '%s'. Login history tracking will not work properly!", LoginTrackerEventListenerProviderFactory.ID, session.getContext().getRealm().getName());
+        RealmModel realm = session.getContext() != null ? session.getContext().getRealm() : null;
+        if (realm == null) {
+            return;
+        }
+        boolean configured = realm.getEventsListenersStream()
+                .anyMatch(LoginTrackerEventListenerProviderFactory.ID::equals);
+        if (!configured) {
+            log.errorf("The '%s' event listener is not configured for realm '%s'. Login history tracking will not work properly!",
+                    LoginTrackerEventListenerProviderFactory.ID, realm.getName());
         }
     }
 

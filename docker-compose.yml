@@ -2,50 +2,50 @@ services:
   keycloak:
     container_name: keycloak
     hostname: keycloak
-    image: quay.io/keycloak/keycloak:26.5.7
+    image: quay.io/keycloak/keycloak:26.8.3
     depends_on:
-      - postgres
+      mariadb:
+        condition: service_healthy
     environment:
       DEBUG_PORT: '*:8787'
       DEBUG: 'true'
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
       KC_BOOTSTRAP_ADMIN_PASSWORD: admin
-      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
-      KC_DB_USER: keycloak
+      KC_DB: mariadb
+      KC_DB_URL: jdbc:mariadb://mariadb:3306/KeycloakDS
+      KC_DB_USERNAME: keycloak
       KC_DB_PASSWORD: keycloak
       KC_LOG_CONSOLE_COLOR: 'true'
-      KC_LOG_LEVEL: INFO,org.b2code:TRACE
-      KC_LOG_CONSOLE_INCLUDE_TRACE: 'false'
-    command: [ 'start-dev', '--debug', '--verbose', '--db', 'postgres', '--features', 'opentelemetry', '--tracing-enabled', 'true', '--tracing-sampler-type', 'always_on', '--tracing-endpoint', 'http://jaeger:4317' ]
+      KC_LOG_LEVEL: INFO,org.b2code:DEBUG
+    command: ['start-dev', '--debug', '--features=declarative-ui']
     ports:
       - "8080:8080"
       - "8443:8443"
       - "8787:8787"
     volumes:
-      - ./provider/target/keycloak-geoaware-shaded.jar:/opt/keycloak/providers/extension.jar
+      - ./provider/target/keycloak-geoaware-shaded.jar:/opt/keycloak/providers/keycloak-geoaware.jar
       - ./provider/src/main/resources/dev/cfg/keycloak.conf:/opt/keycloak/conf/keycloak.conf
-      - ./integration-test/src/test/resources/GeoIP2-City-Test.mmdb:/opt/keycloak/data/geoaware/GeoIP2-City-Test.mmdb
-      - ./integration-test/src/test/resources/GeoLite2-City-Test.mmdb:/opt/keycloak/data/geoaware/GeoLite2-City-Test.mmdb
+      - ./opt/data:/opt/keycloak/data/geoaware
 
-  postgres:
-    container_name: postgres
-    hostname: postgres
-    image: postgres:18
+  mariadb:
+    container_name: keycloak-mariadb
+    hostname: mariadb
+    image: mariadb:10.11
     environment:
-      POSTGRES_DB: keycloak
-      POSTGRES_USER: keycloak
-      POSTGRES_PASSWORD: keycloak
+      MARIADB_DATABASE: KeycloakDS
+      MARIADB_USER: keycloak
+      MARIADB_PASSWORD: keycloak
+      MARIADB_ROOT_PASSWORD: root
+    command: ['--character-set-server=utf8mb4', '--collation-server=utf8mb4_unicode_ci']
     ports:
-      - "5432:5432"
+      - "3306:3306"
     volumes:
-      - postgres-data:/var/lib/postgresql
-
-  jaeger:
-    container_name: jaeger
-    hostname: jaeger
-    image: jaegertracing/all-in-one
-    ports:
-      - "16686:16686"
+      - mariadb-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   maildev:
     container_name: maildev
@@ -58,37 +58,5 @@ services:
       - "8081:8081"
       - "8025:8025"
 
-  export-keycloak-realm:
-    container_name: keycloak-export
-    image: quay.io/keycloak/keycloak:26.5.7
-    profiles:
-      - export-realm
-    depends_on:
-      - postgres
-    environment:
-      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
-      KC_DB_USER: keycloak
-      KC_DB_PASSWORD: keycloak
-      KC_LOG_CONSOLE_COLOR: 'true'
-    command: [ 'export', '--dir', '/opt/keycloak/data/export', '--db', 'postgres', '--users', 'same_file', '--realm', 'test' ]
-    volumes:
-      - ./provider/src/test/resources/realms:/opt/keycloak/data/export
-
-  import-keycloak-realm:
-    container_name: keycloak-import
-    image: quay.io/keycloak/keycloak:26.5.7
-    profiles:
-      - import-realm
-    depends_on:
-      - postgres
-    environment:
-      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
-      KC_DB_USER: keycloak
-      KC_DB_PASSWORD: keycloak
-      KC_LOG_CONSOLE_COLOR: 'true'
-    command: [ 'import', '--dir', '/opt/keycloak/data/import', '--db', 'postgres' ]
-    volumes:
-      - ./provider/src/test/resources/realms:/opt/keycloak/data/import
-
 volumes:
-  postgres-data:
+  mariadb-data:

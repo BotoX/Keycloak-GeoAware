@@ -1,21 +1,26 @@
 package org.b2code.persistence;
 
-import org.b2code.geoip.persistence.entity.LoginRecordEntity;
+import org.b2code.persistence.entity.AsnEntity;
+import org.b2code.persistence.entity.LoginRecordEntity;
+import org.b2code.persistence.entity.UserAgentEntity;
 import org.keycloak.connections.jpa.entityprovider.JpaEntityProvider;
 
-import java.util.Collections;
 import java.util.List;
 
 public class EntityProvider implements JpaEntityProvider {
 
     @Override
     public List<Class<?>> getEntities() {
-        return Collections.singletonList(LoginRecordEntity.class);
+        return List.of(
+                UserAgentEntity.class,
+                AsnEntity.class,
+                LoginRecordEntity.class
+        );
     }
 
     @Override
     public String getChangelogLocation() {
-        return "META-INF/db/changelog/changelog-master.xml";
+        return "META-INF/db/changelog/geoaware-changelog.xml";
     }
 
     @Override
@@ -27,5 +32,4 @@ public class EntityProvider implements JpaEntityProvider {
     public void close() {
         // NOOP
     }
-
 }

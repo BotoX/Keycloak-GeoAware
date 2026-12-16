@@ -14,11 +14,11 @@ public class EntityProviderFactory extends ServerInfoAwareFactory implements Jpa
 
     protected static final String ID = PluginConstants.PLUGIN_NAME_LOWER_CASE;
 
-    private static final EntityProvider entityProvider = new EntityProvider();
+    private static final EntityProvider ENTITY_PROVIDER = new EntityProvider();
 
     @Override
-    public JpaEntityProvider create(KeycloakSession keycloakSession) {
-        return entityProvider;
+    public JpaEntityProvider create(KeycloakSession session) {
+        return ENTITY_PROVIDER;
     }
 
     @Override
@@ -27,7 +27,7 @@ public class EntityProviderFactory extends ServerInfoAwareFactory implements Jpa
     }
 
     @Override
-    public void postInit(KeycloakSessionFactory keycloakSessionFactory) {
+    public void postInit(KeycloakSessionFactory factory) {
         // NOOP
     }
 

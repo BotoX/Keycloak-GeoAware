@@ -10,5 +10,4 @@ public abstract class ServerInfoAwareFactory implements ServerInfoAwareProviderF
     public Map<String, String> getOperationalInfo() {
         return ServerInfo.INFO_MAP;
     }
-
 }

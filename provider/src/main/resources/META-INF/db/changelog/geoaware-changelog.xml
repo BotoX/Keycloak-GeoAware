@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog
+        xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+                      http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.29.xsd"
+        objectQuotingStrategy="QUOTE_ONLY_RESERVED_WORDS">
+
+    <property name="bigint.unsigned" value="BIGINT UNSIGNED" dbms="mariadb,mysql"/>
+    <property name="bigint.unsigned" value="BIGINT" dbms="h2,postgresql,oracle,mssql"/>
+
+    <property name="int.unsigned" value="INT UNSIGNED" dbms="mariadb,mysql"/>
+    <property name="int.unsigned" value="INT" dbms="h2,postgresql,oracle,mssql"/>
+
+    <property name="asn.type" value="INT UNSIGNED" dbms="mariadb,mysql"/>
+    <property name="asn.type" value="BIGINT" dbms="h2,postgresql,oracle,mssql"/>
+
+    <changeSet id="geoaware-v2-init" author="geoaware">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <tableExists tableName="geoaware_login"/>
+            </not>
+        </preConditions>
+
+        <createTable tableName="geoaware_user_agent">
+            <column name="ID" type="${int.unsigned}" autoIncrement="true">
+                <constraints primaryKey="true" primaryKeyName="pk_geoaware_user_agent" nullable="false"/>
+            </column>
+            <column name="UA_HASH" type="BINARY(32)">
+                <constraints nullable="false" unique="true" uniqueConstraintName="uk_geoaware_user_agent_hash"/>
+            </column>
+            <column name="USER_AGENT" type="VARCHAR(512)"/>
+            <column name="DEVICE_OS" type="VARCHAR(50)"/>
+            <column name="DEVICE_OS_VERSION" type="VARCHAR(20)"/>
+            <column name="DEVICE_BROWSER" type="VARCHAR(50)"/>
+            <column name="DEVICE_TYPE" type="VARCHAR(100)"/>
+            <column name="DEVICE_IS_MOBILE" type="BOOLEAN"/>
+        </createTable>
+
+        <createTable tableName="geoaware_asn">
+            <column name="ASN" type="${asn.type}">
+                <constraints primaryKey="true" primaryKeyName="pk_geoaware_asn" nullable="false"/>
+            </column>
+            <column name="AS_DOMAIN" type="VARCHAR(100)"/>
+            <column name="AS_NAME" type="VARCHAR(100)"/>
+        </createTable>
+
+        <createTable tableName="geoaware_login">
+            <column name="ID" type="${bigint.unsigned}" autoIncrement="true">
+                <constraints primaryKey="true" primaryKeyName="pk_geoaware_login" nullable="false"/>
+            </column>
+            <column name="USER_ID" type="VARCHAR(36)">
+                <constraints nullable="false"/>
+            </column>
+            <column name="TIMESTAMP" type="DATETIME">
+                <constraints nullable="false"/>
+            </column>
+            <column name="IP_ADDRESS" type="VARCHAR(45)">
+                <constraints nullable="false"/>
+            </column>
+            <column name="COUNTRY_CODE" type="CHAR(2)"/>
+            <column name="ASN" type="${asn.type}"/>
+            <column name="USER_AGENT_ID" type="${int.unsigned}"/>
+            <column name="EMAIL_SENT" type="BOOLEAN" defaultValueBoolean="false">
+                <constraints nullable="false"/>
+            </column>
+        </createTable>
+
+        <addForeignKeyConstraint
+                baseTableName="geoaware_login"
+                baseColumnNames="USER_ID"
+                constraintName="fk_geoaware_login_user_id"
+                referencedTableName="USER_ENTITY"
+                referencedColumnNames="ID"
+                onDelete="CASCADE"/>
+
+        <addForeignKeyConstraint
+                baseTableName="geoaware_login"
+                baseColumnNames="ASN"
+                constraintName="fk_geoaware_login_asn"
+                referencedTableName="geoaware_asn"
+                referencedColumnNames="ASN"
+                onDelete="SET NULL"/>
+
+        <addForeignKeyConstraint
+                baseTableName="geoaware_login"
+                baseColumnNames="USER_AGENT_ID"
+                constraintName="fk_geoaware_login_user_agent"
+                referencedTableName="geoaware_user_agent"
+                referencedColumnNames="ID"
+                onDelete="SET NULL"/>
+
+        <createIndex indexName="idx_geoaware_login_user_time" tableName="geoaware_login">
+            <column name="USER_ID"/>
+            <column name="TIMESTAMP"/>
+        </createIndex>
+
+        <createIndex indexName="idx_geoaware_login_user_country" tableName="geoaware_login">
+            <column name="USER_ID"/>
+            <column name="COUNTRY_CODE"/>
+        </createIndex>
+
+        <createIndex indexName="idx_geoaware_login_time" tableName="geoaware_login">
+            <column name="TIMESTAMP"/>
+        </createIndex>
+    </changeSet>
+</databaseChangeLog>

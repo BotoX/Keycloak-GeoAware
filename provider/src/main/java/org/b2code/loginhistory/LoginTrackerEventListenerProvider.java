@@ -1,40 +1,76 @@
 package org.b2code.loginhistory;
 
 import lombok.extern.jbosslog.JBossLog;
+import org.b2code.authentication.IpAuthenticator;
 import org.keycloak.device.DeviceRepresentationProvider;
 import org.keycloak.events.Event;
 import org.keycloak.events.EventListenerProvider;
-import org.keycloak.events.EventListenerTransaction;
 import org.keycloak.events.EventType;
 import org.keycloak.events.admin.AdminEvent;
+import org.keycloak.models.AbstractKeycloakTransaction;
+import org.keycloak.models.KeycloakContext;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.representations.account.DeviceRepresentation;
+import org.keycloak.sessions.AuthenticationSessionModel;
+
+import java.util.ArrayList;
+import java.util.List;
 
 @JBossLog
 public class LoginTrackerEventListenerProvider implements EventListenerProvider {
 
-    private final KeycloakSession session;
+    private record PendingLogin(Event event, DeviceRepresentation device, String userAgent, boolean emailSent) {
+    }
 
-    private final EventListenerTransaction tx = new EventListenerTransaction(null, this::trackLogin);
+    private final KeycloakSession session;
+    private final List<PendingLogin> pendingLogins = new ArrayList<>();
 
     public LoginTrackerEventListenerProvider(KeycloakSession session) {
         this.session = session;
-        session.getTransactionManager().enlistAfterCompletion(tx);
+        session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {
+            @Override
+            protected void commitImpl() {
+                for (PendingLogin pending : pendingLogins) {
+                    trackLogin(pending);
+                }
+                pendingLogins.clear();
+            }
+
+            @Override
+            protected void rollbackImpl() {
+                pendingLogins.clear();
+            }
+        });
     }
 
     @Override
     public void onEvent(Event event) {
         if (EventType.LOGIN == event.getType()) {
-            tx.addEvent(event);
+            DeviceRepresentationProvider deviceProvider = session.getProvider(DeviceRepresentationProvider.class);
+            DeviceRepresentation device = deviceProvider != null ? deviceProvider.deviceRepresentation() : null;
+            String userAgent = RequestUserAgentHelper.extract(session);
+            boolean emailSent = consumeEmailSentFlag(event);
+            pendingLogins.add(new PendingLogin(event.clone(), device, userAgent, emailSent));
         }
     }
 
-    private void trackLogin(Event event) {
-        log.debug("Tracking login event");
+    private boolean consumeEmailSentFlag(Event event) {
+        boolean fromNote = false;
+        KeycloakContext context = session.getContext();
+        AuthenticationSessionModel authSession = context != null ? context.getAuthenticationSession() : null;
+        if (authSession != null && "true".equals(authSession.getAuthNote(IpAuthenticator.EMAIL_SENT_AUTH_NOTE))) {
+            authSession.removeAuthNote(IpAuthenticator.EMAIL_SENT_AUTH_NOTE);
+            fromNote = true;
+        }
+        boolean fromEventDetail = event.getDetails() != null
+                && "true".equals(event.getDetails().get(IpAuthenticator.EVENT_DETAIL_EMAIL_SENT));
+        return fromNote || fromEventDetail;
+    }
+
+    private void trackLogin(PendingLogin pending) {
         try {
-            DeviceRepresentationProvider deviceRepProvider = session.getProvider(DeviceRepresentationProvider.class);
-            DeviceRepresentation deviceRep = deviceRepProvider.deviceRepresentation();
-            session.getProvider(LoginHistoryProvider.class).track(deviceRep, event);
+            session.getProvider(LoginHistoryProvider.class)
+                    .track(pending.device(), pending.userAgent(), pending.event(), pending.emailSent());
         } catch (Exception e) {
             log.error("Failed to track login event", e);
         }

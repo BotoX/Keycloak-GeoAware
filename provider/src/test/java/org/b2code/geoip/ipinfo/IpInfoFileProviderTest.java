@@ -1,0 +1,86 @@
+package org.b2code.geoip.ipinfo;
+
+import com.maxmind.db.Reader;
+import org.b2code.geoip.GeoIpInfo;
+import org.b2code.persistence.entity.AsnEntity;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.net.InetAddress;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class IpInfoFileProviderTest {
+
+    @Mock
+    private Reader reader;
+
+    @Test
+    void skipsPrivateAndLoopbackAddressesInProductionMode() throws Exception {
+        IpInfoFileProvider provider = new IpInfoFileProvider(() -> reader, null, false);
+
+        GeoIpInfo loopback = provider.getIpInfo("127.0.0.1");
+        GeoIpInfo rfc1918 = provider.getIpInfo("10.1.2.3");
+
+        assertEquals("127.0.0.1", loopback.ip());
+        assertNull(loopback.countryCode());
+        assertEquals("10.1.2.3", rfc1918.ip());
+        assertNull(rfc1918.countryCode());
+        verifyNoInteractions(reader);
+    }
+
+    @Test
+    void mapsIpInfoLiteResultCleanly() throws Exception {
+        when(reader.get(InetAddress.getByName("143.50.1.2"), IpInfoLiteResult.class))
+                .thenReturn(new IpInfoLiteResult(
+                        "AS1205",
+                        "uni-graz.at",
+                        "University of Graz",
+                        "Europe",
+                        "EU",
+                        "Austria",
+                        "at"
+                ));
+
+        IpInfoFileProvider provider = new IpInfoFileProvider(() -> reader, null, false);
+        GeoIpInfo info = provider.getIpInfo("143.50.1.2");
+
+        assertEquals("143.50.1.2", info.ip());
+        assertEquals("AT", info.countryCode());
+        assertEquals("Austria", info.country());
+        assertEquals(1205L, info.asn());
+        assertEquals("AS1205", info.formattedAsn());
+        assertEquals("uni-graz.at", info.asDomain());
+        assertEquals("University of Graz", info.asName());
+    }
+
+    @Test
+    void fallsBackToLocaleCountryNameWhenCountryMissing() throws Exception {
+        when(reader.get(any(InetAddress.class), eq(IpInfoLiteResult.class)))
+                .thenReturn(new IpInfoLiteResult("AS3320", "telekom.de", "Deutsche Telekom", null, null, null, "DE"));
+
+        IpInfoFileProvider provider = new IpInfoFileProvider(() -> reader, null, false);
+        GeoIpInfo info = provider.getIpInfo("91.114.5.9");
+
+        assertEquals("DE", info.countryCode());
+        assertEquals("Germany", info.country());
+    }
+
+    @Test
+    void parsesValidAndInvalidAsns() {
+        assertEquals(1205L, AsnEntity.parseAsn("AS1205"));
+        assertEquals(1205L, AsnEntity.parseAsn("as1205"));
+        assertEquals(1205L, AsnEntity.parseAsn("1205"));
+        assertEquals(4200000001L, AsnEntity.parseAsn("AS4200000001"));
+        assertNull(AsnEntity.parseAsn(""));
+        assertNull(AsnEntity.parseAsn("AS-1"));
+        assertNull(AsnEntity.parseAsn("AS99999999999"));
+        assertNull(AsnEntity.parseAsn("not-an-asn"));
+    }
+}

@@ -1,10 +1,10 @@
 package org.b2code.mail;
 
-import jakarta.validation.constraints.NotNull;
 import lombok.AccessLevel;
-import lombok.AllArgsConstructor;
+import lombok.NoArgsConstructor;
 import lombok.extern.jbosslog.JBossLog;
-import org.b2code.geoip.persistence.entity.GeoIpInfo;
+import org.b2code.geoip.GeoIpInfo;
+import org.b2code.loginhistory.RequestUserAgentHelper;
 import org.keycloak.common.util.Time;
 import org.keycloak.email.EmailException;
 import org.keycloak.email.EmailTemplateProvider;
@@ -13,7 +13,6 @@ import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
 import org.keycloak.representations.account.DeviceRepresentation;
-import org.keycloak.services.Urls;
 import org.keycloak.sessions.AuthenticationSessionModel;
 
 import java.util.Collections;
@@ -22,79 +21,74 @@ import java.util.HashMap;
 import java.util.Map;
 
 @JBossLog
-@AllArgsConstructor(access = AccessLevel.PRIVATE)
-public class EmailHelper {
+@NoArgsConstructor(access = AccessLevel.PRIVATE)
+public final class EmailHelper {
 
-    public static void sendNewIpEmail(@NotNull GeoIpInfo geoIpInfo, @NotNull DeviceRepresentation deviceRepresentation, @NotNull KeycloakSession session, @NotNull UserModel user, @NotNull RealmModel realm) {
+    public static final String SUBJECT_KEY = "loginFromNewIpSubject";
+    public static final String TEMPLATE_NAME = "login-from-new-ip.ftl";
+
+    public static boolean sendNewIpEmail(
+            GeoIpInfo geoIpInfo,
+            DeviceRepresentation device,
+            KeycloakSession session,
+            UserModel user,
+            RealmModel realm
+    ) {
+        if (user == null || user.getEmail() == null || user.getEmail().isBlank()) {
+            log.debugf("Skipping new-login email because user has no email address");
+            return false;
+        }
+
+        Map<String, Object> params = buildParams(geoIpInfo, device, RequestUserAgentHelper.extract(session));
+        return send(session, user, realm, params);
+    }
+
+    public static Map<String, Object> buildParams(GeoIpInfo geoIpInfo, DeviceRepresentation device, String rawUserAgent) {
         Map<String, Object> params = new HashMap<>();
-        params.putAll(getGeoIpParams(geoIpInfo));
-        params.putAll(getUserAgentParams(deviceRepresentation));
-        params.putAll(getResetCredentialText(session));
-        send(session, user, realm, EmailType.LOGIN_FROM_NEW_IP, params);
-    }
+        params.put("date", new Date(Time.currentTimeMillis()));
+        params.put("ip", geoIpInfo != null && geoIpInfo.ip() != null ? geoIpInfo.ip() : "?");
+        params.put("country", geoIpInfo != null && geoIpInfo.country() != null ? geoIpInfo.country() : "?");
+        params.put("country_code", geoIpInfo != null && geoIpInfo.countryCode() != null ? geoIpInfo.countryCode() : "?");
+        params.put("asn", geoIpInfo != null && geoIpInfo.formattedAsn() != null ? geoIpInfo.formattedAsn() : "?");
+        params.put("as_domain", geoIpInfo != null && geoIpInfo.asDomain() != null ? geoIpInfo.asDomain() : "?");
+        params.put("as_name", geoIpInfo != null && geoIpInfo.asName() != null ? geoIpInfo.asName() : "?");
 
-    public static void sendNewDeviceEmail(@NotNull GeoIpInfo geoIpInfo, @NotNull DeviceRepresentation deviceRepresentation, @NotNull KeycloakSession session, @NotNull UserModel user, @NotNull RealmModel realm) {
-        Map<String, Object> params = new HashMap<>();
-        params.putAll(getGeoIpParams(geoIpInfo));
-        params.putAll(getUserAgentParams(deviceRepresentation));
-        params.putAll(getResetCredentialText(session));
-        send(session, user, realm, EmailType.LOGIN_FROM_NEW_DEVICE, params);
-    }
-
-    private static Map<String, Object> getGeoIpParams(GeoIpInfo geoIpInfo) {
-        if (geoIpInfo == null) {
-            return Map.of("city", "?", "country", "?", "date", new Date(Time.currentTimeMillis()), "ip", "?", "accuracyRadius", "?");
+        String browser = device != null && device.getBrowser() != null ? device.getBrowser() : "?";
+        String os = "?";
+        if (device != null && device.getOs() != null) {
+            os = device.getOsVersion() != null && !device.getOsVersion().isBlank()
+                    ? device.getOs() + " " + device.getOsVersion()
+                    : device.getOs();
         }
-        Map<String, Object> geoIpParams = new HashMap<>();
-        geoIpParams.put("country", geoIpInfo.getCountry() != null ? geoIpInfo.getCountry() : "?");
-        geoIpParams.put("country_code", geoIpInfo.getCountryCode() != null ? geoIpInfo.getCountryCode() : "?");
-        geoIpParams.put("asn", geoIpInfo.getAsn() != null ? geoIpInfo.getAsn() : "?");
-        geoIpParams.put("as_domain", geoIpInfo.getAs_domain() != null ? geoIpInfo.getAs_domain() : "?");
-        geoIpParams.put("as_name", geoIpInfo.getAs_name() != null ? geoIpInfo.getAs_name() : "?");
-        geoIpParams.put("date", new Date(Time.currentTimeMillis()));
-        geoIpParams.put("ip", geoIpInfo.getIp());
-        return geoIpParams;
+        params.put("browser", browser);
+        params.put("os", os);
+        params.put("userAgent", rawUserAgent != null ? rawUserAgent : "");
+        return params;
     }
 
-    private static Map<String, Object> getResetCredentialText(KeycloakSession session) {
-        return Map.of("resetCredentialsHelp", session.getContext().getRealm().isResetPasswordAllowed() ? "${resetCredentialsActionHelpText} " + getResetCredentialUrl(session) : "${contactAdminHelpText}");
-    }
-
-    private static String getResetCredentialUrl(KeycloakSession session) {
-        return Urls.loginResetCredentials(session.getContext().getUri().getBaseUri(), session.getContext().getRealm().getName()).toString();
-    }
-
-    private static Map<String, Object> getUserAgentParams(DeviceRepresentation userAgentInfo) {
-        if (userAgentInfo == null) {
-            return Map.of("browser", "?", "os", "?");
-        }
-        Map<String, Object> userAgentParams = new HashMap<>();
-        userAgentParams.put("browser", userAgentInfo.getBrowser() != null ? userAgentInfo.getBrowser() : "?");
-        String os = userAgentInfo.getOs();
-        if (os != null && userAgentInfo.getOsVersion() != null) {
-            os += " " + userAgentInfo.getOsVersion();
-        }
-        userAgentParams.put("os", os != null ? os : "?");
-        return userAgentParams;
-    }
-
-    public static void send(KeycloakSession session, UserModel user, RealmModel realm, EmailType type, Map<String, Object> params) {
-        log.debugf("Sending email to %s (%s)", user.getEmail(), type);
-        AuthenticationSessionModel authenticatedSession = session.getContext().getAuthenticationSession();
-        // Keycloak allows the language to be set in the login flow. Since an attacker could change the language, we need to ensure that the email is sent in the user's preferred or default language.
-        String userRequestLocale = authenticatedSession.getAuthNote(LocaleSelectorProvider.USER_REQUEST_LOCALE);
+    private static boolean send(KeycloakSession session, UserModel user, RealmModel realm, Map<String, Object> params) {
+        log.debugf("Sending GeoAware alert email to %s", user.getEmail());
+        AuthenticationSessionModel authSession = session.getContext().getAuthenticationSession();
+        String userRequestLocale = authSession != null
+                ? authSession.getAuthNote(LocaleSelectorProvider.USER_REQUEST_LOCALE)
+                : null;
         if (userRequestLocale != null) {
-            authenticatedSession.removeAuthNote(LocaleSelectorProvider.USER_REQUEST_LOCALE);
+            authSession.removeAuthNote(LocaleSelectorProvider.USER_REQUEST_LOCALE);
         }
         try {
-            EmailTemplateProvider emailTemplateProvider = session.getProvider(EmailTemplateProvider.class).setRealm(realm).setUser(user).setAuthenticationSession(authenticatedSession);
-            emailTemplateProvider.send(type.getSubjectKey(), Collections.emptyList(), type.getTemplateName(), params);
+            EmailTemplateProvider emailProvider = session.getProvider(EmailTemplateProvider.class)
+                    .setRealm(realm)
+                    .setUser(user)
+                    .setAuthenticationSession(authSession);
+            emailProvider.send(SUBJECT_KEY, Collections.emptyList(), TEMPLATE_NAME, params);
+            return true;
         } catch (EmailException e) {
-            log.error("Failed to send email. Please check if your email settings are correct.", e);
-        }
-        if (userRequestLocale != null) {
-            authenticatedSession.setAuthNote(LocaleSelectorProvider.USER_REQUEST_LOCALE, userRequestLocale);
+            log.error("Failed to send GeoAware alert email. Please check realm email settings.", e);
+            return false;
+        } finally {
+            if (userRequestLocale != null) {
+                authSession.setAuthNote(LocaleSelectorProvider.USER_REQUEST_LOCALE, userRequestLocale);
+            }
         }
     }
-
 }

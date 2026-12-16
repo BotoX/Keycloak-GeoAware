@@ -9,6 +9,8 @@ import org.keycloak.provider.Spi;
 @AutoService(Spi.class)
 public class LoginHistorySpi implements Spi {
 
+    public static final String SPI_NAME = PluginConstants.PLUGIN_NAME_LOWER_CASE + "-login-history";
+
     @Override
     public boolean isInternal() {
         return false;
@@ -16,7 +18,7 @@ public class LoginHistorySpi implements Spi {
 
     @Override
     public String getName() {
-        return PluginConstants.PLUGIN_NAME_LOWER_CASE + "-login-history";
+        return SPI_NAME;
     }
 
     @Override
@@ -25,7 +27,7 @@ public class LoginHistorySpi implements Spi {
     }
 
     @Override
-    public Class<? extends ProviderFactory<LoginHistoryProvider>> getProviderFactoryClass() {
+    public Class<? extends ProviderFactory<?>> getProviderFactoryClass() {
         return LoginHistoryProviderFactory.class;
     }
 }

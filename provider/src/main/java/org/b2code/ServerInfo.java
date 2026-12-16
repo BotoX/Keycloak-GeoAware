@@ -12,5 +12,4 @@ public class ServerInfo {
             "Version", Objects.requireNonNullElse(ServerInfo.class.getPackage().getImplementationVersion(), "dev"),
             "Plugin", PluginConstants.PLUGIN_NAME
     );
-
 }
