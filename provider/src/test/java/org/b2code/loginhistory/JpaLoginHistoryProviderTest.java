@@ -144,7 +144,7 @@ class JpaLoginHistoryProviderTest {
     void flagsImpossibleTravelAndHostingWhenRecentLoginInDistantCountry() {
         NetworkIntelProvider intel = mock(NetworkIntelProvider.class);
         when(intel.getImpossibleTravelPolicy()).thenReturn(ImpossibleTravelPolicy.DEFAULT);
-        when(intel.classify(any(GeoIpInfo.class))).thenReturn(new NetworkClassification(false, false, false, true));
+        when(intel.classify(any(GeoIpInfo.class))).thenReturn(new NetworkClassification(false, false, false, false, true));
         when(intel.classify(eq("80.109.10.5"), isNull())).thenReturn(NetworkClassification.NONE);
         when(outerSession.getProvider(NetworkIntelProvider.class)).thenReturn(intel);
 
@@ -174,6 +174,23 @@ class JpaLoginHistoryProviderTest {
                 eq(false),
                 eq(RiskFlags.IMPOSSIBLE_TRAVEL | RiskFlags.HOSTING)
         );
+    }
+
+    @Test
+    void isUnknownLocationReturnsFalseWhenCountryIsNull() {
+        KeycloakContext ctx = outerSession.getContext();
+        org.keycloak.sessions.AuthenticationSessionModel authSession = mock(org.keycloak.sessions.AuthenticationSessionModel.class);
+        org.keycloak.models.UserModel user = mock(org.keycloak.models.UserModel.class);
+        org.keycloak.common.ClientConnection conn = mock(org.keycloak.common.ClientConnection.class);
+        when(ctx.getAuthenticationSession()).thenReturn(authSession);
+        when(authSession.getAuthenticatedUser()).thenReturn(user);
+        when(user.getId()).thenReturn("user-1");
+        when(ctx.getConnection()).thenReturn(conn);
+        when(conn.getRemoteAddr()).thenReturn("10.0.0.5");
+        when(geoIpProvider.getIpInfo("10.0.0.5")).thenReturn(GeoIpInfo.empty("10.0.0.5"));
+
+        assertFalse(provider.isUnknownLocation(), "Null/unmapped country must never trigger Unknown Location email storm");
+        verify(txRepository, never()).hasCountryBeenUsed(any(), any());
     }
 
     private static Event loginEvent() {

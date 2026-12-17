@@ -132,6 +132,12 @@
                             <shadedArtifactAttached>true</shadedArtifactAttached>
                             <shadedClassifierName>shaded</shadedClassifierName>
                             <finalName>${project.artifactId}-shaded</finalName>
+                            <relocations>
+                                <relocation>
+                                    <pattern>com.maxmind.db</pattern>
+                                    <shadedPattern>org.b2code.shaded.com.maxmind.db</shadedPattern>
+                                </relocation>
+                            </relocations>
                             <filters>
                                 <filter>
                                     <artifact>*:*</artifact>

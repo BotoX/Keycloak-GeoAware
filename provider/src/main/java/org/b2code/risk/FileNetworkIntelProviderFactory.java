@@ -8,6 +8,7 @@ import org.b2code.persistence.entity.AsnEntity;
 import org.keycloak.Config;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
+import org.keycloak.timer.TimerProvider;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -36,6 +37,7 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
     private static final String HOSTING_IPV6_FILE_PARAM = "hostingIpv6File";
     private static final String HOSTING_ASN_FILE_PARAM = "hostingAsnFile";
     private static final String TRUSTED_CIDRS_PARAM = "trustedCidrs";
+    private static final String TRUSTED_VPN_CIDRS_PARAM = "trustedVpnCidrs";
     private static final String TRUSTED_ASNS_PARAM = "trustedAsns";
     private static final String RELAY_ASNS_PARAM = "relayAsns";
     private static final String IGNORED_TARGET_COUNTRIES_PARAM = "ignoredTargetCountries";
@@ -57,9 +59,16 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
     static final String DEFAULT_RELAY_ASNS = "13335"; // Cloudflare WARP
     static final String DEFAULT_IGNORED_TARGET_COUNTRIES = "AT";
     private static final long DEFAULT_RELOAD_CHECK_INTERVAL_SECONDS = 300L;
+    private static final String RELOAD_TASK_NAME = PluginConstants.PLUGIN_NAME + "_NetworkIntelReloadTask";
+    static final int MIN_FEED_IPV4_PREFIX = 8;
+    static final int MIN_FEED_IPV6_PREFIX = 16;
+    static final long MAX_FEED_FILE_BYTES = 32L * 1024 * 1024; // 32 MiB safety cap
+    static final int MAX_FEED_ENTRIES = 500_000;
 
     private static final List<String> BUILTIN_PRIVATE_CIDRS = List.of(
             "10.0.0.0/8",
+            "100.64.0.0/10",
+            "169.254.0.0/16",
             "172.16.0.0/12",
             "192.168.0.0/16",
             "127.0.0.0/8",
@@ -74,10 +83,12 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
 
     private Config.Scope config;
     private CidrTrie trustedCidrs = buildTrustedCidrs(null);
+    private CidrTrie trustedVpnCidrs = new CidrTrie();
     private Set<Long> trustedAsns = Set.of();
     private Set<Long> relayAsns = parseAsnSet(DEFAULT_RELAY_ASNS);
     private Set<String> ignoredTargetCountries = parseCountrySet(DEFAULT_IGNORED_TARGET_COUNTRIES);
     private ImpossibleTravelPolicy impossibleTravelPolicy = ImpossibleTravelPolicy.DEFAULT;
+    private volatile boolean timerScheduled = false;
 
     private final AtomicReference<FileNetworkIntelProvider.FeedSnapshot> snapshotRef =
             new AtomicReference<>(FileNetworkIntelProvider.FeedSnapshot.EMPTY);
@@ -94,6 +105,7 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
         return new FileNetworkIntelProvider(
                 this::getSnapshot,
                 trustedCidrs,
+                trustedVpnCidrs,
                 trustedAsns,
                 relayAsns,
                 ignoredTargetCountries,
@@ -105,6 +117,7 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
     public void init(Config.Scope config) {
         this.config = config;
         this.trustedCidrs = buildTrustedCidrs(config != null ? config.get(TRUSTED_CIDRS_PARAM) : null);
+        this.trustedVpnCidrs = buildConfiguredCidrs(config != null ? config.get(TRUSTED_VPN_CIDRS_PARAM) : null);
         this.trustedAsns = parseAsnSet(config != null ? config.get(TRUSTED_ASNS_PARAM) : null);
         this.relayAsns = parseAsnSet(config != null ? config.get(RELAY_ASNS_PARAM, DEFAULT_RELAY_ASNS) : DEFAULT_RELAY_ASNS);
         this.ignoredTargetCountries = parseCountrySet(
@@ -179,10 +192,29 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
     @Override
     public void postInit(KeycloakSessionFactory factory) {
         reloadIfNeeded(true);
+        scheduleBackgroundReload(factory);
+    }
+
+    private void scheduleBackgroundReload(KeycloakSessionFactory factory) {
+        long intervalSeconds = getReloadCheckIntervalSeconds();
+        if (factory == null || intervalSeconds <= 0) {
+            return;
+        }
+        try (KeycloakSession session = factory.create()) {
+            TimerProvider timer = session.getProvider(TimerProvider.class);
+            if (timer != null) {
+                timer.scheduleTask(s -> reloadIfNeeded(false), intervalSeconds * 1000L, RELOAD_TASK_NAME);
+                timerScheduled = true;
+            }
+        } catch (Exception e) {
+            log.debug("Could not schedule background network-intel reload timer; falling back to lazy checks", e);
+        }
     }
 
     FileNetworkIntelProvider.FeedSnapshot getSnapshot() {
-        reloadIfNeeded(false);
+        if (!timerScheduled) {
+            reloadIfNeeded(false);
+        }
         return snapshotRef.get();
     }
 
@@ -263,14 +295,15 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
             hostingV6Sig = newHostingV6Sig;
             hostingAsnSig = newHostingAsnSig;
 
-            log.infof("Loaded GeoAware network intel feeds from '%s': relayCidrs=%d, vpnCidrs=%d, hostingCidrs=%d, hostingAsns=%d, relayAsns=%d, trustedCidrs=%d",
+            log.infof("Loaded GeoAware network intel feeds from '%s': relayCidrs=%d, vpnCidrs=%d, hostingCidrs=%d, hostingAsns=%d, relayAsns=%d, trustedCidrs=%d, trustedVpnCidrs=%d",
                     dir.toAbsolutePath(),
                     nextRelay.size(),
                     nextVpn.size(),
                     nextHostingCidrs.size(),
                     nextHostingAsns.size(),
                     relayAsns.size(),
-                    trustedCidrs.size());
+                    trustedCidrs.size(),
+                    trustedVpnCidrs.size());
         }
     }
 
@@ -284,9 +317,26 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
         if (file == null || !Files.isRegularFile(file) || !Files.isReadable(file)) {
             return;
         }
+        try {
+            long fileSize = Files.size(file);
+            if (fileSize > MAX_FEED_FILE_BYTES) {
+                log.warnf("Skipping CIDR feed '%s' because size %d exceeds safety cap of %d bytes",
+                        file.toAbsolutePath(), fileSize, MAX_FEED_FILE_BYTES);
+                return;
+            }
+        } catch (IOException e) {
+            log.warnf(e, "Failed to stat CIDR feed '%s'", file.toAbsolutePath());
+            return;
+        }
+        int rejected = 0;
+        boolean capped = false;
         try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
             String line;
             while ((line = reader.readLine()) != null) {
+                if (trie.size() >= MAX_FEED_ENTRIES) {
+                    capped = true;
+                    break;
+                }
                 String trimmed = line.trim();
                 if (trimmed.isEmpty() || trimmed.startsWith("#")) {
                     continue;
@@ -297,7 +347,17 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
                     token = comma >= 0 ? trimmed.substring(0, comma).trim() : trimmed;
                     token = stripQuotes(token);
                 }
-                trie.addCidr(token);
+                if (!trie.addCidr(token, MIN_FEED_IPV4_PREFIX, MIN_FEED_IPV6_PREFIX)) {
+                    rejected++;
+                }
+            }
+            if (rejected > 0) {
+                log.debugf("Skipped %d invalid or overly broad (< /%d IPv4 or < /%d IPv6) entries in '%s'",
+                        rejected, MIN_FEED_IPV4_PREFIX, MIN_FEED_IPV6_PREFIX, file.toAbsolutePath());
+            }
+            if (capped) {
+                log.warnf("CIDR feed '%s' hit entry safety cap (%d); remaining lines ignored",
+                        file.toAbsolutePath(), MAX_FEED_ENTRIES);
             }
         } catch (IOException e) {
             log.warnf(e, "Failed to read CIDR feed '%s'", file.toAbsolutePath());
@@ -308,10 +368,26 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
         if (file == null || !Files.isRegularFile(file) || !Files.isReadable(file)) {
             return Set.of();
         }
+        try {
+            long fileSize = Files.size(file);
+            if (fileSize > MAX_FEED_FILE_BYTES) {
+                log.warnf("Skipping hosting ASN feed '%s' because size %d exceeds safety cap of %d bytes",
+                        file.toAbsolutePath(), fileSize, MAX_FEED_FILE_BYTES);
+                return Set.of();
+            }
+        } catch (IOException e) {
+            log.warnf(e, "Failed to stat hosting ASN feed '%s'", file.toAbsolutePath());
+            return Set.of();
+        }
         Set<Long> asns = new HashSet<>();
         try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
             String line;
             while ((line = reader.readLine()) != null) {
+                if (asns.size() >= MAX_FEED_ENTRIES) {
+                    log.warnf("Hosting ASN feed '%s' hit entry safety cap (%d); remaining lines ignored",
+                            file.toAbsolutePath(), MAX_FEED_ENTRIES);
+                    break;
+                }
                 String trimmed = line.trim();
                 if (trimmed.isEmpty() || trimmed.startsWith("#")) {
                     continue;
@@ -334,6 +410,17 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
         for (String cidr : BUILTIN_PRIVATE_CIDRS) {
             trie.addCidr(cidr);
         }
+        addConfiguredCidrs(trie, configured);
+        return trie;
+    }
+
+    private static CidrTrie buildConfiguredCidrs(String configured) {
+        CidrTrie trie = new CidrTrie();
+        addConfiguredCidrs(trie, configured);
+        return trie;
+    }
+
+    private static void addConfiguredCidrs(CidrTrie trie, String configured) {
         if (configured != null && !configured.isBlank()) {
             for (String token : configured.split("[,;\\s]+")) {
                 if (!token.isBlank()) {
@@ -341,7 +428,6 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
                 }
             }
         }
-        return trie;
     }
 
     static Set<Long> parseAsnSet(String raw) {

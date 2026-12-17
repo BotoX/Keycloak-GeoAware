@@ -11,6 +11,7 @@ public class FileNetworkIntelProvider implements NetworkIntelProvider {
 
     private final Supplier<FeedSnapshot> feedSnapshotSupplier;
     private final CidrTrie trustedCidrs;
+    private final CidrTrie trustedVpnCidrs;
     private final Set<Long> trustedAsns;
     private final Set<Long> relayAsns;
     private final Set<String> ignoredTargetCountries;
@@ -19,6 +20,7 @@ public class FileNetworkIntelProvider implements NetworkIntelProvider {
     FileNetworkIntelProvider(
             Supplier<FeedSnapshot> feedSnapshotSupplier,
             CidrTrie trustedCidrs,
+            CidrTrie trustedVpnCidrs,
             Set<Long> trustedAsns,
             Set<Long> relayAsns,
             Set<String> ignoredTargetCountries,
@@ -26,6 +28,7 @@ public class FileNetworkIntelProvider implements NetworkIntelProvider {
     ) {
         this.feedSnapshotSupplier = feedSnapshotSupplier;
         this.trustedCidrs = trustedCidrs;
+        this.trustedVpnCidrs = trustedVpnCidrs != null ? trustedVpnCidrs : new CidrTrie();
         this.trustedAsns = trustedAsns;
         this.relayAsns = relayAsns;
         this.ignoredTargetCountries = ignoredTargetCountries;
@@ -38,10 +41,14 @@ public class FileNetworkIntelProvider implements NetworkIntelProvider {
     public NetworkClassification classify(String ipAddress, Long asn) {
         byte[] ipBytes = CidrTrie.parseIpLiteral(ipAddress != null ? ipAddress.trim() : null);
 
+        if (ipBytes != null && trustedVpnCidrs.containsBytes(ipBytes)) {
+            return new NetworkClassification(true, true, false, false, false);
+        }
+
         boolean trusted = (ipBytes != null && trustedCidrs.containsBytes(ipBytes))
                 || (asn != null && trustedAsns.contains(asn));
         if (trusted) {
-            return new NetworkClassification(true, false, false, false);
+            return new NetworkClassification(true, false, false, false, false);
         }
 
         FeedSnapshot feeds = feedSnapshotSupplier.get();
@@ -52,14 +59,14 @@ public class FileNetworkIntelProvider implements NetworkIntelProvider {
         boolean relay = (asn != null && relayAsns.contains(asn))
                 || (ipBytes != null && feeds.relayCidrs().containsBytes(ipBytes));
         if (relay) {
-            return new NetworkClassification(false, true, false, false);
+            return new NetworkClassification(false, false, true, false, false);
         }
 
         boolean vpn = ipBytes != null && feeds.vpnCidrs().containsBytes(ipBytes);
         boolean hostingCidrMatch = !vpn && ipBytes != null && feeds.hostingCidrs().containsBytes(ipBytes);
         boolean hostingAsnMatch = asn != null && feeds.hostingAsns().contains(asn);
         boolean hosting = hostingCidrMatch || hostingAsnMatch;
-        return new NetworkClassification(false, false, vpn, hosting);
+        return new NetworkClassification(false, false, false, vpn, hosting);
     }
 
     @Override

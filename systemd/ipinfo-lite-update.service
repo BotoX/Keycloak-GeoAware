@@ -5,12 +5,29 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+# Run as an unprivileged user owning /var/lib/GeoIP (adjust to match your Keycloak/geoip user)
+User=keycloak
+Group=keycloak
 EnvironmentFile=/etc/ipinfo-update.env
 ExecStart=/usr/local/sbin/update-ipinfo-lite.sh
 
 # Hardening
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectHome=yes
 ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 ReadWritePaths=/var/lib/GeoIP

@@ -49,7 +49,24 @@ public interface LoginRecordRepository extends Provider {
 
     List<LoginRecordEntity> findFiltered(LoginRecordFilter filter, int firstResult, int maxResults);
 
+    /**
+     * Keyset-paginated batch query ordered by {@code (time DESC, id DESC)} strictly after the
+     * given cursor, used for O(1)-memory streaming CSV exports without OFFSET degradation or drift.
+     */
+    default List<LoginRecordEntity> findFilteredBatchAfter(
+            LoginRecordFilter filter,
+            Instant cursorTime,
+            Long cursorId,
+            int maxResults
+    ) {
+        return findFiltered(filter, 0, maxResults);
+    }
+
     long countFiltered(LoginRecordFilter filter);
 
-    long cleanupOldRecords(int hoursToKeep);
+    default long cleanupOldRecords(int hoursToKeep) {
+        return cleanupOldRecords(hoursToKeep, true);
+    }
+
+    long cleanupOldRecords(int hoursToKeep, boolean pruneOrphans);
 }

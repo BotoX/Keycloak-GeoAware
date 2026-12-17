@@ -64,18 +64,23 @@ public final class ImpossibleTravelDetector {
         if (currentCountry == null) {
             return DetectionResult.NONE;
         }
-        if (networkIntel != null && networkIntel.isIgnoredImpossibleTravelTarget(currentCountry)) {
-            return DetectionResult.NONE;
-        }
 
         ImpossibleTravelPolicy effectivePolicy = policy != null ? policy : ImpossibleTravelPolicy.DEFAULT;
         NetworkClassification classification = currentClassification != null
                 ? currentClassification
                 : NetworkClassification.NONE;
-        if (classification.trusted() || classification.relay()) {
+        // Only institutional VPN pools (trustedVpn) and privacy relays are excluded — physical campus
+        // networks (trusted && !trustedVpn) remain valid physical location anchors/targets.
+        if (classification.trustedVpn() || classification.relay()) {
             return DetectionResult.NONE;
         }
         if (effectivePolicy.suppressOnVpn() && classification.vpn()) {
+            return DetectionResult.NONE;
+        }
+        // Ignored target countries (e.g. home country AT for roaming SIMs) do not suppress hosting/VPS IPs
+        if (!classification.hosting()
+                && networkIntel != null
+                && networkIntel.isIgnoredImpossibleTravelTarget(currentCountry)) {
             return DetectionResult.NONE;
         }
 
@@ -130,7 +135,8 @@ public final class ImpossibleTravelDetector {
                         : Double.POSITIVE_INFINITY;
             }
 
-            // Context-aware suppression (#2a historical familiarity + #2b device match)
+            // Context-aware suppression (#2a historical familiarity + #2b device match).
+            // Never suppress hosting/VPS/datacenter jumps using familiarity or User-Agent matching.
             boolean sameDevice = currentDevice != null && currentDevice.matches(prev.getUserAgent());
 
             if (familiarCache == null) {
@@ -140,18 +146,20 @@ public final class ImpossibleTravelDetector {
             }
             boolean familiar = familiarCache;
 
-            if (familiar) {
-                if (sameDevice) {
+            if (!classification.hosting()) {
+                if (familiar) {
+                    // Regional familiarity suppresses roaming noise (< familiarDiffDeviceMinDistanceKm).
+                    // Intercontinental jumps (>= 3000 km) are NOT suppressed solely on User-Agent equality
+                    // because modern frozen User-Agents (Chrome UA Reduction) collide across millions of users.
+                    if (distanceKm < 0.0 || distanceKm < effectivePolicy.familiarDiffDeviceMinDistanceKm()) {
+                        continue;
+                    }
+                } else if (sameDevice
+                        && distanceKm >= 0.0
+                        && effectivePolicy.sameDeviceMinDistanceKm() > 0.0
+                        && distanceKm < effectivePolicy.sameDeviceMinDistanceKm()) {
                     continue;
                 }
-                if (distanceKm < 0.0 || distanceKm < effectivePolicy.familiarDiffDeviceMinDistanceKm()) {
-                    continue;
-                }
-            } else if (sameDevice
-                    && distanceKm >= 0.0
-                    && effectivePolicy.sameDeviceMinDistanceKm() > 0.0
-                    && distanceKm < effectivePolicy.sameDeviceMinDistanceKm()) {
-                continue;
             }
 
             return new DetectionResult(
@@ -183,7 +191,8 @@ public final class ImpossibleTravelDetector {
         if (networkIntel != null) {
             Long prevAsn = prev.getAsn() != null ? prev.getAsn().getAsn() : null;
             NetworkClassification prevClass = networkIntel.classify(prev.getIpAddress(), prevAsn);
-            if (prevClass.trusted() || prevClass.relay()) {
+            // Physical campus (trusted && !trustedVpn) IS a valid physical anchor; only institutional VPNs & relays are excluded
+            if (prevClass.trustedVpn() || prevClass.relay()) {
                 return true;
             }
             if (suppressOnVpn && prevClass.vpn()) {

@@ -37,7 +37,7 @@ import java.util.Locale;
 public class JpaLoginHistoryProvider implements LoginHistoryProvider {
 
     static final int MAX_RECORD_ATTEMPTS = 3;
-    static final int RECENT_LOGINS_LOOKBACK_LIMIT = 10;
+    static final int RECENT_LOGINS_LOOKBACK_LIMIT = 50;
 
     private final KeycloakSession session;
     private final GeoIpProvider geoIpProvider;
@@ -160,14 +160,19 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
             return false;
         }
         GeoIpInfo geoIpInfo = getCurrentGeoIpInfo();
-        if (geoIpInfo == null) {
+        if (geoIpInfo == null || geoIpInfo.countryCode() == null || geoIpInfo.countryCode().isBlank()) {
             return false;
         }
         return !loginRecordRepository.hasCountryBeenUsed(userId, geoIpInfo.countryCode());
     }
 
     @Override
-    public boolean isImpossibleTravel(int windowMinutes, boolean triggerOnVpn, boolean triggerOnHosting) {
+    public boolean isImpossibleTravel(
+            int windowMinutes,
+            boolean triggerOnVpn,
+            boolean triggerOnHosting,
+            boolean triggerOnRelay
+    ) {
         String userId = getAuthenticatedUserId();
         if (userId == null) {
             return false;
@@ -180,8 +185,11 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
                 ? networkIntelProvider.classify(geoIpInfo)
                 : NetworkClassification.NONE;
 
-        if (classification.trusted() || classification.relay()) {
+        if (classification.trustedVpn()) {
             return false;
+        }
+        if (classification.relay()) {
+            return triggerOnRelay;
         }
         if (triggerOnVpn && classification.vpn()) {
             return true;

@@ -91,11 +91,31 @@ public class UserAgentEntity {
         if (rawUserAgent == null) {
             return null;
         }
-        String trimmed = rawUserAgent.trim();
-        if (trimmed.isEmpty()) {
+        String sanitized = stripControlCharacters(rawUserAgent).trim();
+        if (sanitized.isEmpty()) {
             return null;
         }
-        return truncate(trimmed, USER_AGENT_MAX_LENGTH);
+        return truncate(sanitized, USER_AGENT_MAX_LENGTH);
+    }
+
+    private static String stripControlCharacters(String value) {
+        StringBuilder sb = null;
+        int len = value.length();
+        for (int i = 0; i < len; i++) {
+            char c = value.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                if (sb == null) {
+                    sb = new StringBuilder(len);
+                    sb.append(value, 0, i);
+                }
+                if (c == '\t' || c == '\r' || c == '\n') {
+                    sb.append(' ');
+                }
+            } else if (sb != null) {
+                sb.append(c);
+            }
+        }
+        return sb != null ? sb.toString() : value;
     }
 
     public static byte[] computeHash(String normalizedUa, String os, String osVersion, String browser, String deviceType, Boolean isMobile) {

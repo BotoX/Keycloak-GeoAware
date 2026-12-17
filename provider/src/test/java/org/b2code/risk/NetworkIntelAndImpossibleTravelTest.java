@@ -36,17 +36,29 @@ class NetworkIntelAndImpossibleTravelTest {
         assertTrue(trie.contains("2a09:bac1:1234::1"));
         assertFalse(trie.contains("2001:db8::1"));
         assertFalse(trie.contains("hostname.uni-graz.at"));
+        // Hex-looking hostnames must never parse as IPs or trigger DNS lookups
+        assertNull(CidrTrie.parseIpLiteral("cafe.de"));
+        assertNull(CidrTrie.parseIpLiteral("dead.beef"));
+        assertFalse(trie.contains("cafe.de"));
+        // External feed min-prefix guardrails reject catch-all /0../7 (v4) and /0../15 (v6)
+        assertFalse(trie.addCidr("0.0.0.0/0", 8, 16));
+        assertFalse(trie.addCidr("10.0.0.0/7", 8, 16));
+        assertFalse(trie.addCidr("::/0", 8, 16));
+        assertFalse(trie.addCidr("2000::/15", 8, 16));
+        assertTrue(trie.addCidr("198.51.100.0/24", 8, 16));
     }
 
     @Test
     void loadsFeedsFromDiskAndClassifiesTrustedRelayVpnHosting(@TempDir Path tempDir) throws Exception {
         Files.writeString(tempDir.resolve("icloud-private-relay.csv"), """
-                # Apple iCloud Private Relay
+                # Apple iCloud Private Relay (+ poisoned /0 entry that must be rejected)
+                0.0.0.0/0,US,US-CA,Bogus,
                 104.28.10.0/24,AT,AT-6,Graz,
                 2a09:bac0:1000::/48,DE,DE-BY,Munich,
                 """);
         Files.writeString(tempDir.resolve("vpn-ipv4.txt"), """
-                # X4BNet VPN
+                # X4BNet VPN (+ poisoned /0 entry that must be rejected)
+                0.0.0.0/0
                 185.65.134.0/24
                 """);
         Files.writeString(tempDir.resolve("datacenter-ipv4.txt"), """
@@ -62,6 +74,7 @@ class NetworkIntelAndImpossibleTravelTest {
         Config.Scope scope = mockScope(Map.of(
                 "dataPath", tempDir.toString(),
                 "trustedCidrs", "143.50.0.0/16",
+                "trustedVpnCidrs", "143.50.16.0/24,143.50.50.0/27",
                 "relayAsns", "13335"
         ));
 
@@ -70,10 +83,21 @@ class NetworkIntelAndImpossibleTravelTest {
         factory.postInit(null);
         NetworkIntelProvider intel = factory.create(null);
 
-        // Trusted campus CIDR overrides everything
+        // Physical campus CIDR => trusted=true, trustedVpn=false
         NetworkClassification campus = intel.classify("143.50.10.10", 16509L);
         assertTrue(campus.trusted());
+        assertFalse(campus.trustedVpn());
         assertEquals(RiskFlags.NONE, campus.toRiskFlags());
+
+        // Institutional UniVPN pool => trusted=true, trustedVpn=true
+        NetworkClassification uniVpn = intel.classify("143.50.16.42", 1114L);
+        assertTrue(uniVpn.trusted());
+        assertTrue(uniVpn.trustedVpn());
+        assertEquals(RiskFlags.NONE, uniVpn.toRiskFlags());
+
+        // Poisoned 0.0.0.0/0 in feeds must NOT match ordinary residential IPs
+        NetworkClassification residential = intel.classify("80.109.10.5", 8447L);
+        assertEquals(NetworkClassification.NONE, residential);
 
         // Apple iCloud Private Relay CIDR
         NetworkClassification appleRelay = intel.classify("104.28.10.42", 16509L);
@@ -131,6 +155,8 @@ class NetworkIntelAndImpossibleTravelTest {
         assertTrue(atSe > 600.0 && atSe < 1000.0, "AT-SE expected ~705km, got " + atSe);
         double atTr = CountryGeo.minDistanceKm("AT", "TR");
         assertTrue(atTr > 700.0 && atTr < 1200.0, "AT-TR expected ~880km, got " + atTr);
+        double atRu = CountryGeo.minDistanceKm("AT", "RU");
+        assertTrue(atRu > 550.0 && atRu < 850.0, "AT-RU expected ~613km (split Kaliningrad/EU RU), got " + atRu);
         double atUs = CountryGeo.minDistanceKm("AT", "US");
         assertTrue(atUs > 5000.0 && atUs < 7000.0, "AT-US expected ~5650km, got " + atUs);
         double atJp = CountryGeo.minDistanceKm("AT", "JP");
@@ -148,11 +174,13 @@ class NetworkIntelAndImpossibleTravelTest {
     void physicsAndContextAwareImpossibleTravelWorksAcrossAllScenarios(@TempDir Path tempDir) throws Exception {
         Files.writeString(tempDir.resolve("icloud-private-relay.csv"), "104.28.10.0/24,US,US-CA,San Jose,\n");
         Files.writeString(tempDir.resolve("vpn-ipv4.txt"), "185.65.134.0/24\n");
+        Files.writeString(tempDir.resolve("datacenter-ipv4.txt"), "52.10.0.0/16\n");
 
         FileNetworkIntelProviderFactory factory = new FileNetworkIntelProviderFactory();
         factory.init(mockScope(Map.of(
                 "dataPath", tempDir.toString(),
                 "trustedCidrs", "143.50.0.0/16",
+                "trustedVpnCidrs", "143.50.16.0/24",
                 "trustedAsns", "1114"
         )));
         factory.postInit(null);
@@ -241,10 +269,9 @@ class NetworkIntelAndImpossibleTravelTest {
         assertFalse(ImpossibleTravelDetector.evaluate(
                 trRes, now, intel.classify(trRes), fpPhone, List.of(prevAt20m), intel, policy, "TR"::equals).impossibleTravel());
 
-        // 8. Historical familiarity (#2a + #2b): AT -> US (~5650 km >= 3000 km) when US IS familiar:
-        //    - Same device => SUPPRESSED (user's own device/VPN)
-        //    - Different device => STILL FLAGGED (possible concurrent takeover!)
-        assertFalse(ImpossibleTravelDetector.evaluate(
+        // 8. Intercontinental jump (AT -> US, ~5382 km >= 3000 km) when US IS familiar:
+        //    Flagged on both different AND same User-Agent (protects against Chrome frozen-UA collisions!)
+        assertTrue(ImpossibleTravelDetector.evaluate(
                 usRes, now, intel.classify(usRes), fpLaptop, List.of(prevAt20m), intel, policy, "US"::equals).impossibleTravel());
         ImpossibleTravelDetector.DetectionResult familiarDiffDevHit = ImpossibleTravelDetector.evaluate(
                 usRes, now, intel.classify(usRes), fpPhone, List.of(prevAt20m), intel, policy, "US"::equals);
@@ -252,7 +279,17 @@ class NetworkIntelAndImpossibleTravelTest {
         assertTrue(familiarDiffDevHit.familiarCountry());
         assertFalse(familiarDiffDevHit.sameDevice());
 
-        // 9. Benign exclusions: commercial VPN, Apple Relay, neighbors, trusted ASN (AS1114), ignored target (AT)
+        // 8b. Split RU box: AT -> RU (20 min, different device) is now detected!
+        GeoIpInfo ruRes = new GeoIpInfo("95.165.10.1", "RU", "Russia", 12389L, "rt.ru", "Rostelecom");
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                ruRes, now, intel.classify(ruRes), fpPhone, List.of(prevAt20m), intel, policy, cc -> false).impossibleTravel());
+
+        // 8c. Hosting/VPS jumps are NEVER suppressed by same-device UA match, familiarity, or ignoredTargetCountries
+        GeoIpInfo gbHosting = new GeoIpInfo("52.10.5.5", "GB", "United Kingdom", 16509L, "amazonaws.com", "Amazon");
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                gbHosting, now, intel.classify(gbHosting), fpLaptop, List.of(prevAt20m), intel, policy, "GB"::equals).impossibleTravel());
+
+        // 9. Benign exclusions: commercial VPN, Apple Relay, neighbors, UniVPN pool, residential ignored target (AT)
         GeoIpInfo usVpn = new GeoIpInfo("185.65.134.10", "US", "United States", 9009L, "m247.com", "M247");
         assertFalse(ImpossibleTravelDetector.evaluate(
                 usVpn, now, intel.classify(usVpn), fpPhone, List.of(prevAt20m), intel, policy, cc -> false).impossibleTravel());
@@ -266,21 +303,35 @@ class NetworkIntelAndImpossibleTravelTest {
         assertFalse(ImpossibleTravelDetector.evaluate(
                 siRes, now, intel.classify(siRes), fpPhone, List.of(prevAt20m), intel, policy, cc -> false).impossibleTravel());
 
-        // Previous login from trusted campus ASN 1114 => excluded anchor => NOT flagged
+        // Physical campus office PC (143.50.10.10, AS1114) IS a valid AT anchor => Campus -> US in 5 min IS FLAGGED!
         LoginRecordEntity prevCampus = LoginRecordEntity.builder()
                 .id(4L)
                 .userId("user-1")
                 .time(now.minus(5, ChronoUnit.MINUTES))
-                .ipAddress("193.170.1.1")
+                .ipAddress("143.50.10.10")
+                .countryCode("AT")
+                .asn(AsnEntity.builder().asn(1114L).build())
+                .userAgent(uaLaptop)
+                .riskFlags(RiskFlags.NONE)
+                .build();
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                usRes, now, intel.classify(usRes), fpPhone, List.of(prevCampus), intel, policy, cc -> false).impossibleTravel());
+
+        // Institutional UniVPN pool (143.50.16.42, AS1114) IS excluded as both anchor and target
+        LoginRecordEntity prevUniVpn = LoginRecordEntity.builder()
+                .id(41L)
+                .userId("user-1")
+                .time(now.minus(5, ChronoUnit.MINUTES))
+                .ipAddress("143.50.16.42")
                 .countryCode("AT")
                 .asn(AsnEntity.builder().asn(1114L).build())
                 .userAgent(uaLaptop)
                 .riskFlags(RiskFlags.NONE)
                 .build();
         assertFalse(ImpossibleTravelDetector.evaluate(
-                usRes, now, intel.classify(usRes), fpPhone, List.of(prevCampus), intel, policy, cc -> false).impossibleTravel());
+                usRes, now, intel.classify(usRes), fpPhone, List.of(prevUniVpn), intel, policy, cc -> false).impossibleTravel());
 
-        // Foreign Wi-Fi (US) -> Austrian roaming SIM (AT, default ignored target) => suppressed
+        // Foreign Wi-Fi (US) -> Austrian roaming SIM (AT residential, default ignored target) => suppressed
         LoginRecordEntity prevUs = LoginRecordEntity.builder()
                 .id(5L)
                 .userId("user-1")
@@ -293,6 +344,11 @@ class NetworkIntelAndImpossibleTravelTest {
         GeoIpInfo atMobile = new GeoIpInfo("80.109.10.5", "AT", "Austria", 8447L, "a1.net", "A1 Telekom Austria");
         assertFalse(ImpossibleTravelDetector.evaluate(
                 atMobile, now, intel.classify(atMobile), fpLaptop, List.of(prevUs), intel, policy, cc -> false).impossibleTravel());
+
+        // Foreign Wi-Fi (US) -> Austrian hosting/VPS IP => NOT suppressed by ignoredTargetCountries
+        GeoIpInfo atHosting = new GeoIpInfo("52.10.9.9", "AT", "Austria", 16509L, "amazonaws.com", "Amazon");
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                atHosting, now, intel.classify(atHosting), fpLaptop, List.of(prevUs), intel, policy, cc -> false).impossibleTravel());
     }
 
     private static Config.Scope mockScope(Map<String, String> values) {

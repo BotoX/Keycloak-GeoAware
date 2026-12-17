@@ -49,11 +49,15 @@ FLAG_HOSTING = 1 << 2
 FLAG_RELAY = 1 << 3
 
 EARTH_RADIUS_KM = 6371.0088
-RECENT_LOGINS_LOOKBACK_LIMIT = 10
+RECENT_LOGINS_LOOKBACK_LIMIT = 50
 UNKNOWN_COUNTRY_FALLBACK_WINDOW_SECONDS = 120 * 60
+MIN_FEED_IPV4_PREFIX = 8
+MIN_FEED_IPV6_PREFIX = 16
 
 BUILTIN_PRIVATE_CIDRS = (
     "10.0.0.0/8",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
     "172.16.0.0/12",
     "192.168.0.0/16",
     "127.0.0.0/8",
@@ -118,7 +122,13 @@ COUNTRY_BOXES: dict[str, tuple[tuple[float, float, float, float], ...]] = {
     "PT": ((36.96, 42.15, -9.50, -6.19), (32.63, 39.73, -31.27, -16.28)),
     "RO": ((43.62, 48.27, 20.26, 29.71),),
     "RS": ((42.23, 46.19, 18.85, 23.01),),
-    "RU": ((41.19, 77.72, 19.64, 180.00), (64.00, 71.60, -180.00, -169.05)),
+    "RU": (
+        (54.32, 55.30, 19.64, 22.89),
+        (50.00, 70.00, 27.30, 60.00),
+        (41.19, 50.50, 36.60, 49.00),
+        (42.30, 77.72, 60.00, 180.00),
+        (64.00, 71.60, -180.00, -169.05),
+    ),
     "SE": ((55.34, 62.50, 11.11, 19.20), (62.00, 69.06, 12.10, 24.17)),
     "SI": ((45.42, 46.88, 13.38, 16.61),),
     "SJ": ((74.30, 80.83, 10.50, 33.50),),
@@ -415,13 +425,16 @@ class CidrIndex:
         self._v6_ends: list[int] = []
         self.count = 0
 
-    def add(self, token: str) -> None:
+    def add(self, token: str, min_v4_prefix: int = 0, min_v6_prefix: int = 0) -> None:
         s = token.strip().strip('"').strip()
         if not s or s.startswith("#"):
             return
         try:
             net = ipaddress.ip_network(s, strict=False)
         except ValueError:
+            return
+        min_prefix = min_v4_prefix if net.version == 4 else min_v6_prefix
+        if net.prefixlen < min_prefix:
             return
         start = int(net.network_address)
         end = int(net.broadcast_address)
@@ -486,7 +499,7 @@ def load_cidr_file(path: Path, index: CidrIndex, csv_first_col: bool = False) ->
             if csv_first_col:
                 comma = s.find(",")
                 s = s[:comma] if comma >= 0 else s
-            index.add(s)
+            index.add(s, MIN_FEED_IPV4_PREFIX, MIN_FEED_IPV6_PREFIX)
 
 
 def parse_asn(raw: str) -> int | None:
@@ -570,6 +583,7 @@ def evaluate_impossible_travel(
     ts: int,
     cc: str,
     ua_id: int,
+    is_hosting: bool,
     recent_valid: collections.deque[tuple[int, str, int]],
     earliest_clean_ts: dict[str, int],
     ignored_target_countries: set[str],
@@ -581,7 +595,9 @@ def evaluate_impossible_travel(
     same_dev_min_km: float,
 ) -> tuple[bool, str, int, float, float, bool, bool]:
     """Mirror of org.b2code.risk.ImpossibleTravelDetector.evaluate."""
-    if not cc or cc in ignored_target_countries or not recent_valid:
+    if not cc or not recent_valid:
+        return (False, "", -1, 0.0, 0.0, False, False)
+    if not is_hosting and cc in ignored_target_countries:
         return (False, "", -1, 0.0, 0.0, False, False)
 
     window_start = ts - lookback_seconds
@@ -617,13 +633,12 @@ def evaluate_impossible_travel(
                 familiar_cache = False
         familiar = familiar_cache
 
-        if familiar:
-            if same_device:
+        if not is_hosting:
+            if familiar:
+                if dist_km < 0.0 or dist_km < familiar_diff_dev_min_km:
+                    continue
+            elif same_device and dist_km >= 0.0 and same_dev_min_km > 0.0 and dist_km < same_dev_min_km:
                 continue
-            if dist_km < 0.0 or dist_km < familiar_diff_dev_min_km:
-                continue
-        elif same_device and dist_km >= 0.0 and same_dev_min_km > 0.0 and dist_km < same_dev_min_km:
-            continue
 
         return (True, prev_cc, delta_sec, max(0.0, dist_km), implied_speed, same_device, familiar)
 
@@ -639,8 +654,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--user", default=None, help="Database user (optional)")
     p.add_argument("--socket", default=None, help="Unix socket path (optional)")
     p.add_argument("--data-path", default="/var/lib/GeoIP", help="Directory containing feed files (default: /var/lib/GeoIP)")
-    p.add_argument("--trusted-cidrs", default="", help="Comma-separated trusted/campus CIDRs (e.g. 143.50.0.0/16)")
-    p.add_argument("--trusted-asns", default="", help="Comma-separated trusted ASNs (e.g. 1114)")
+    p.add_argument("--trusted-cidrs", default="", help="Comma-separated physical campus CIDRs (e.g. 143.50.0.0/16) — valid impossible-travel anchors")
+    p.add_argument("--trusted-vpn-cidrs", default="", help="Comma-separated institutional VPN pool CIDRs (excluded from impossible travel)")
+    p.add_argument("--trusted-asns", default="", help="Comma-separated trusted campus ASNs (e.g. 1114)")
     p.add_argument("--relay-asns", default=DEFAULT_RELAY_ASNS, help="Comma-separated privacy relay ASNs (default: 13335)")
     p.add_argument("--ignored-target-countries", default=DEFAULT_IGNORED_TARGET_COUNTRIES, help="Comma-separated countries never flagged as impossible-travel target (default: AT)")
     p.add_argument("--max-lookback-hours", type=int, default=DEFAULT_MAX_LOOKBACK_HOURS, help="Max lookback window in hours for distance/speed check (default: 24)")
@@ -670,6 +686,11 @@ def main(argv: list[str] | None = None) -> int:
     for cidr in args.trusted_cidrs.replace(";", ",").split(","):
         trusted_cidrs.add(cidr)
     trusted_cidrs.finalize()
+
+    trusted_vpn_cidrs = CidrIndex()
+    for cidr in args.trusted_vpn_cidrs.replace(";", ",").split(","):
+        trusted_vpn_cidrs.add(cidr)
+    trusted_vpn_cidrs.finalize()
 
     relay_cidrs = CidrIndex()
     load_cidr_file(data_dir / "icloud-private-relay.csv", relay_cidrs, csv_first_col=True)
@@ -702,7 +723,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"Loaded feeds from {data_dir}: "
-        f"trustedCidrs={trusted_cidrs.count}, trustedAsns={len(trusted_asns)}, "
+        f"trustedCidrs={trusted_cidrs.count}, trustedVpnCidrs={trusted_vpn_cidrs.count}, trustedAsns={len(trusted_asns)}, "
         f"relayCidrs={relay_cidrs.count}, vpnCidrs={vpn_cidrs.count}, "
         f"hostingCidrs={hosting_cidrs.count}, hostingAsns={len(hosting_asns)}, relayAsns={len(relay_asns)}",
         file=sys.stderr,
@@ -715,9 +736,9 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
     )
 
-    classify_cache: dict[tuple[str, int], tuple[bool, bool, bool, bool]] = {}
+    classify_cache: dict[tuple[str, int], tuple[bool, bool, bool, bool, bool]] = {}
 
-    def classify(ip_str: str, asn_val: int) -> tuple[bool, bool, bool, bool]:
+    def classify(ip_str: str, asn_val: int) -> tuple[bool, bool, bool, bool, bool]:
         key = (ip_str, asn_val)
         cached = classify_cache.get(key)
         if cached is not None:
@@ -728,16 +749,18 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError:
             ip_obj = None
 
-        if trusted_cidrs.contains_ip(ip_obj) or (asn_val and asn_val in trusted_asns):
-            res = (True, False, False, False)
+        if trusted_vpn_cidrs.contains_ip(ip_obj):
+            res = (True, True, False, False, False)
+        elif trusted_cidrs.contains_ip(ip_obj) or (asn_val and asn_val in trusted_asns):
+            res = (True, False, False, False, False)
         elif (asn_val and asn_val in relay_asns) or relay_cidrs.contains_ip(ip_obj):
-            res = (False, True, False, False)
+            res = (False, False, True, False, False)
         else:
             is_vpn = vpn_cidrs.contains_ip(ip_obj)
             is_hosting = (not is_vpn and hosting_cidrs.contains_ip(ip_obj)) or (
                 asn_val != 0 and asn_val in hosting_asns
             )
-            res = (False, False, is_vpn, is_hosting)
+            res = (False, False, False, is_vpn, is_hosting)
 
         classify_cache[key] = res
         return res
@@ -814,7 +837,7 @@ def main(argv: list[str] | None = None) -> int:
             recent_valid.clear()
             earliest_clean_ts.clear()
 
-        trusted, relay, vpn, hosting = classify(ip_str, asn_val)
+        trusted, trusted_vpn, relay, vpn, hosting = classify(ip_str, asn_val)
         flags = FLAG_NONE
         if vpn:
             flags |= FLAG_VPN
@@ -826,12 +849,14 @@ def main(argv: list[str] | None = None) -> int:
             flags |= FLAG_RELAY
             count_relay += 1
 
-        # Match ImpossibleTravelDetector.java: trusted/relay/VPN excluded from impossible travel
-        if cc and not trusted and not relay and not vpn:
+        # Match ImpossibleTravelDetector.java: institutional VPN (trusted_vpn), relay, and commercial VPN
+        # are excluded; physical campus (trusted && !trusted_vpn) stays as a valid physical anchor/target.
+        if cc and not trusted_vpn and not relay and not vpn:
             hit, prev_cc, delta_sec, dist_km, implied_speed, same_dev, familiar = evaluate_impossible_travel(
                 ts=ts,
                 cc=cc,
                 ua_id=ua_id,
+                is_hosting=hosting,
                 recent_valid=recent_valid,
                 earliest_clean_ts=earliest_clean_ts,
                 ignored_target_countries=ignored_target_countries,

@@ -704,13 +704,18 @@ function extractDownloadFilename(response, fallback) {
 
 function isPrivateIpAddress(ip) {
   if (!ip || typeof ip !== "string") return false;
-  const s = ip.trim().toLowerCase();
-  if (s.startsWith("10.") || s.startsWith("192.168.") || s.startsWith("127.")) return true;
+  let s = ip.trim().toLowerCase();
+  if (s.startsWith("::ffff:")) s = s.slice(7);
+  if (s.startsWith("10.") || s.startsWith("192.168.") || s.startsWith("127.") || s.startsWith("169.254.")) return true;
   if (s.startsWith("172.")) {
     const second = Number(s.split(".")[1]);
     if (second >= 16 && second <= 31) return true;
   }
-  return s === "::1" || s.startsWith("fc") || s.startsWith("fd") || s.startsWith("fe80:");
+  if (s.startsWith("100.")) {
+    const second = Number(s.split(".")[1]);
+    if (second >= 64 && second <= 127) return true;
+  }
+  return s === "::1" || s === "::" || s.startsWith("fc") || s.startsWith("fd") || s.startsWith("fe80:");
 }
 
 function formatRiskBadge(flagName) {
@@ -922,7 +927,9 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
       if (seq !== this._federationsSeq || !response.ok) return;
       const list = await response.json();
       this._federations = Array.isArray(list) ? list : [];
-      this._render();
+      if (!this._dropdownOpen) {
+        this._render();
+      }
     } catch {
       // Federation list is best-effort
     }
@@ -943,7 +950,9 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
       const response = await this._authFetch(url, "application/json");
       if (seq !== this._summarySeq || !response.ok) return;
       this._summary = await response.json();
-      this._render();
+      if (!this._dropdownOpen) {
+        this._render();
+      }
     } catch {
       // Summary bar is best-effort
     }
@@ -1869,12 +1878,14 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
         const ipDetailNode = item.ipAddress
           ? h("span", {},
               h("span", { className: "ga-mono" }, item.ipAddress),
-              h("a", {
-                href: `https://ipinfo.io/${encodeURIComponent(item.ipAddress)}`,
-                target: "_blank",
-                rel: "noopener noreferrer",
-                className: "ga-ext-link",
-              }, "ipinfo.io ↗")
+              !isPrivateIpAddress(item.ipAddress)
+                ? h("a", {
+                    href: `https://ipinfo.io/${encodeURIComponent(item.ipAddress)}`,
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    className: "ga-ext-link",
+                  }, "ipinfo.io ↗")
+                : null
             )
           : "—";
 

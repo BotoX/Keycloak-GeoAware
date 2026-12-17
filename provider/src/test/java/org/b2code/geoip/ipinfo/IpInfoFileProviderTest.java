@@ -27,11 +27,19 @@ class IpInfoFileProviderTest {
 
         GeoIpInfo loopback = provider.getIpInfo("127.0.0.1");
         GeoIpInfo rfc1918 = provider.getIpInfo("10.1.2.3");
+        GeoIpInfo cgnat = provider.getIpInfo("100.64.5.6");
+        GeoIpInfo ipv6Ula = provider.getIpInfo("fd12:3456::1");
+        GeoIpInfo ipv4MappedPrivate = provider.getIpInfo("::ffff:10.0.0.1");
+        GeoIpInfo hostname = provider.getIpInfo("cafe.de");
 
         assertEquals("127.0.0.1", loopback.ip());
         assertNull(loopback.countryCode());
         assertEquals("10.1.2.3", rfc1918.ip());
         assertNull(rfc1918.countryCode());
+        assertNull(cgnat.countryCode());
+        assertNull(ipv6Ula.countryCode());
+        assertNull(ipv4MappedPrivate.countryCode());
+        assertNull(hostname.countryCode());
         verifyNoInteractions(reader);
     }
 

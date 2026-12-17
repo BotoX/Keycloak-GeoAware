@@ -11,7 +11,11 @@ public interface LoginHistoryProvider extends Provider {
 
     boolean isUnknownLocation();
 
-    boolean isImpossibleTravel(int windowMinutes, boolean triggerOnVpn, boolean triggerOnHosting);
+    default boolean isImpossibleTravel(int windowMinutes, boolean triggerOnVpn, boolean triggerOnHosting) {
+        return isImpossibleTravel(windowMinutes, triggerOnVpn, triggerOnHosting, false);
+    }
+
+    boolean isImpossibleTravel(int windowMinutes, boolean triggerOnVpn, boolean triggerOnHosting, boolean triggerOnRelay);
 
     GeoIpInfo getCurrentGeoIpInfo();
 }

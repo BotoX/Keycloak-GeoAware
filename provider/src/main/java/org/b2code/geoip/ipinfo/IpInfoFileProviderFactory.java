@@ -11,6 +11,7 @@ import org.b2code.geoip.GeoIpProviderFactory;
 import org.keycloak.Config;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
+import org.keycloak.timer.TimerProvider;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -49,13 +50,35 @@ public class IpInfoFileProviderFactory extends ServerInfoAwareFactory implements
         this.config = config;
     }
 
+    private static final String RELOAD_TASK_NAME = PluginConstants.PLUGIN_NAME + "_IpInfoReloadTask";
+    private volatile boolean timerScheduled = false;
+
     @Override
     public void postInit(KeycloakSessionFactory factory) {
         reloadIfNeeded(true);
+        scheduleBackgroundReload(factory);
+    }
+
+    private void scheduleBackgroundReload(KeycloakSessionFactory factory) {
+        long intervalSeconds = getReloadCheckIntervalSeconds();
+        if (factory == null || intervalSeconds <= 0) {
+            return;
+        }
+        try (KeycloakSession session = factory.create()) {
+            TimerProvider timer = session.getProvider(TimerProvider.class);
+            if (timer != null) {
+                timer.scheduleTask(s -> reloadIfNeeded(false), intervalSeconds * 1000L, RELOAD_TASK_NAME);
+                timerScheduled = true;
+            }
+        } catch (Exception e) {
+            log.debug("Could not schedule background MMDB reload timer; falling back to lazy reload checks", e);
+        }
     }
 
     Reader getReader() {
-        reloadIfNeeded(false);
+        if (!timerScheduled) {
+            reloadIfNeeded(false);
+        }
         return readerRef.get();
     }
 
@@ -103,14 +126,14 @@ public class IpInfoFileProviderFactory extends ServerInfoAwareFactory implements
                 log.infof("Loaded IPinfo Lite MMDB '%s' (type='%s', buildEpoch=%s)",
                         candidate.toAbsolutePath(), meta.databaseType(), meta.buildEpoch());
 
-                Reader oldReader = readerRef.getAndSet(newReader);
+                // Reader.FileMode.MEMORY loads the entire MMDB into a heap byte[] and closes its file descriptor
+                // during construction. Do NOT call oldReader.close() here: concurrent login threads may still be
+                // mid-lookup on oldReader and closing it nulls its bufferHolderReference (use-after-close race).
+                // Dropping the reference allows GC to reclaim it safely once in-flight lookups finish.
+                readerRef.set(newReader);
                 loadedFile = candidate;
                 loadedModifiedMillis = mtime;
                 loadedSize = size;
-
-                if (oldReader != null) {
-                    closeQuietly(oldReader);
-                }
             }
         } catch (IOException e) {
             log.errorf(e, "Failed to load MMDB database file '%s'", candidate.toAbsolutePath());

@@ -208,7 +208,10 @@ public final class CountryGeo {
         put(m, "RO", 43.62, 48.27, 20.26, 29.71);
         put(m, "RS", 42.23, 46.19, 18.85, 23.01);
         putMulti(m, "RU",
-                new Box(41.19, 77.72, 19.64, 180.00),    // Main Eurasia
+                new Box(54.32, 55.30, 19.64, 22.89),      // Kaliningrad Oblast
+                new Box(50.00, 70.00, 27.30, 60.00),      // European Russia
+                new Box(41.19, 50.50, 36.60, 49.00),      // Southern Russia & Caucasus
+                new Box(42.30, 77.72, 60.00, 180.00),     // Siberia & Far East
                 new Box(64.00, 71.60, -180.00, -169.05)); // Chukotka east of 180
         putMulti(m, "SE",
                 new Box(55.34, 62.50, 11.11, 19.20),  // Southern Sweden

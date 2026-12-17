@@ -185,9 +185,21 @@ class JpaLoginRecordRepositoryTest {
         assertEquals("143.50.2.5", page1.get(1).getIpAddress());
         assertEquals("143.50.1.1", page2.get(0).getIpAddress());
 
-        // IP prefix filter
+        // IP prefix filter (and wildcard escaping prevents '%' from matching all rows)
         LoginRecordFilter ipFilter = LoginRecordFilter.builder().userId("user-1").ipAddress("143.50.").build();
         assertEquals(2L, repository.countFiltered(ipFilter));
+        assertEquals(0L, repository.countFiltered(LoginRecordFilter.builder().userId("user-1").ipAddress("%").build()));
+        assertEquals(0L, repository.countFiltered(LoginRecordFilter.builder().userId("user-1").search("%").build()));
+
+        // Keyset pagination produces the exact same descending order without OFFSET
+        List<LoginRecordEntity> keyset1 = repository.findFilteredBatchAfter(
+                LoginRecordFilter.builder().userId("user-1").build(), null, null, 2);
+        assertEquals(2, keyset1.size());
+        LoginRecordEntity last1 = keyset1.getLast();
+        List<LoginRecordEntity> keyset2 = repository.findFilteredBatchAfter(
+                LoginRecordFilter.builder().userId("user-1").build(), last1.getTime(), last1.getId(), 2);
+        assertEquals(1, keyset2.size());
+        assertEquals("143.50.1.1", keyset2.getFirst().getIpAddress());
 
         // Country & ASN filter
         LoginRecordFilter deFilter = LoginRecordFilter.builder().userId("user-1").countryCode("de").asn(3320L).build();
@@ -281,15 +293,30 @@ class JpaLoginRecordRepositoryTest {
         });
         em.clear();
 
-        long deleted = inTxReturn(() -> repository.cleanupOldRecords(24 * 30));
+        long deleted = inTxReturn(() -> repository.cleanupOldRecords(24 * 30, false));
         em.clear();
 
         assertEquals(1L, deleted);
         assertEquals(1L, em.createQuery("SELECT COUNT(r) FROM LoginRecordEntity r", Long.class).getSingleResult());
+        // Orphans preserved until pruneOrphans=true runs
+        assertEquals(2L, em.createQuery("SELECT COUNT(ua) FROM UserAgentEntity ua", Long.class).getSingleResult());
+        assertEquals(2L, em.createQuery("SELECT COUNT(a) FROM AsnEntity a", Long.class).getSingleResult());
+
+        long deletedSecond = inTxReturn(() -> repository.cleanupOldRecords(24 * 30, true));
+        em.clear();
+
+        assertEquals(0L, deletedSecond);
         assertEquals(1L, em.createQuery("SELECT COUNT(ua) FROM UserAgentEntity ua", Long.class).getSingleResult());
         assertEquals(1L, em.createQuery("SELECT COUNT(a) FROM AsnEntity a", Long.class).getSingleResult());
         assertNull(em.find(AsnEntity.class, 64500L));
         assertNotNull(em.find(AsnEntity.class, 1205L));
+    }
+
+    @Test
+    void stripsControlCharactersFromUserAgent() {
+        String dirty = "Mozilla/5.0\r\nFAKE_LOG_LINE\u0000\u001B[31m\tChrome/130";
+        String clean = UserAgentEntity.normalizeUserAgent(dirty);
+        assertEquals("Mozilla/5.0  FAKE_LOG_LINE[31m Chrome/130", clean);
     }
 
     @Test

@@ -42,8 +42,8 @@ public class CountryConditionalAuthenticator implements ConditionalAuthenticator
 
         String rawAllowed = cfg.getOrDefault(ALLOWED_COUNTRIES_CONFIG_KEY, DEFAULT_ALLOWED_COUNTRIES);
         boolean ignoreTrusted = parseBoolean(cfg.get(IGNORE_TRUSTED_CONFIG_KEY), true);
-        boolean ignoreRelays = parseBoolean(cfg.get(IGNORE_RELAYS_CONFIG_KEY), true);
-        boolean matchUnknownCountry = parseBoolean(cfg.get(MATCH_UNKNOWN_COUNTRY_CONFIG_KEY), false);
+        boolean ignoreRelays = parseBoolean(cfg.get(IGNORE_RELAYS_CONFIG_KEY), false);
+        boolean matchUnknownCountry = parseBoolean(cfg.get(MATCH_UNKNOWN_COUNTRY_CONFIG_KEY), true);
         boolean negate = parseBoolean(cfg.get(NEGATE_CONFIG_KEY), false);
 
         LoginHistoryProvider loginHistory = context.getSession().getProvider(LoginHistoryProvider.class);

@@ -27,6 +27,8 @@ import java.util.function.Supplier;
 public class JpaLoginRecordRepository implements LoginRecordRepository {
 
     static final int SMALL_FEDERATION_USER_LIMIT = 500;
+    static final int CLEANUP_BATCH_SIZE = 10_000;
+    private static final char LIKE_ESCAPE_CHAR = '!';
 
     private final Supplier<EntityManager> entityManagerSupplier;
 
@@ -252,6 +254,26 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
 
     @Override
     public List<LoginRecordEntity> findFiltered(LoginRecordFilter filter, int firstResult, int maxResults) {
+        return queryFiltered(filter, null, null, firstResult, maxResults);
+    }
+
+    @Override
+    public List<LoginRecordEntity> findFilteredBatchAfter(
+            LoginRecordFilter filter,
+            Instant cursorTime,
+            Long cursorId,
+            int maxResults
+    ) {
+        return queryFiltered(filter, cursorTime, cursorId, 0, maxResults);
+    }
+
+    private List<LoginRecordEntity> queryFiltered(
+            LoginRecordFilter filter,
+            Instant cursorTime,
+            Long cursorId,
+            int firstResult,
+            int maxResults
+    ) {
         List<String> smallFederationUserIds = resolveSmallFederationUserIdsIfApplicable(filter);
         if (smallFederationUserIds != null && smallFederationUserIds.isEmpty()) {
             return List.of();
@@ -265,12 +287,17 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
         }
         jpql.append(" LEFT JOIN FETCH r.asn a LEFT JOIN FETCH r.userAgent ua WHERE 1=1");
         appendFilters(jpql, params, filter, joinRealmUser, smallFederationUserIds);
+        if (cursorTime != null && cursorId != null) {
+            jpql.append(" AND (r.time < :cursorTime OR (r.time = :cursorTime AND r.id < :cursorId))");
+            params.put("cursorTime", cursorTime);
+            params.put("cursorId", cursorId);
+        }
         jpql.append(" ORDER BY r.time DESC, r.id DESC");
 
         TypedQuery<LoginRecordEntity> query = em().createQuery(jpql.toString(), LoginRecordEntity.class);
         params.forEach(query::setParameter);
 
-        if (firstResult >= 0) {
+        if (firstResult > 0) {
             query.setFirstResult(firstResult);
         }
         if (maxResults > 0) {
@@ -390,8 +417,8 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
             }
         }
         if (hasText(filter.ipAddress())) {
-            jpql.append(" AND r.ipAddress LIKE :ipPrefix");
-            params.put("ipPrefix", filter.ipAddress().trim() + "%");
+            jpql.append(" AND r.ipAddress LIKE :ipPrefix ESCAPE '").append(LIKE_ESCAPE_CHAR).append("'");
+            params.put("ipPrefix", escapeLikeLiteral(filter.ipAddress().trim()) + "%");
         }
         if (hasText(filter.countryCode())) {
             jpql.append(" AND r.countryCode = :countryCode");
@@ -414,13 +441,15 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
             params.put("dateTo", filter.dateTo());
         }
         if (hasText(filter.search())) {
-            jpql.append(" AND (LOWER(a.asName) LIKE :search")
-                    .append(" OR LOWER(a.asDomain) LIKE :search")
-                    .append(" OR LOWER(ua.userAgent) LIKE :search")
-                    .append(" OR LOWER(ua.browser) LIKE :search")
-                    .append(" OR LOWER(ua.os) LIKE :search")
-                    .append(" OR LOWER(ua.deviceType) LIKE :search)");
-            params.put("search", "%" + filter.search().trim().toLowerCase(Locale.ROOT) + "%");
+            String esc = " ESCAPE '" + LIKE_ESCAPE_CHAR + "'";
+            jpql.append(" AND (LOWER(a.asName) LIKE :search").append(esc)
+                    .append(" OR LOWER(a.asDomain) LIKE :search").append(esc)
+                    .append(" OR LOWER(ua.userAgent) LIKE :search").append(esc)
+                    .append(" OR LOWER(ua.browser) LIKE :search").append(esc)
+                    .append(" OR LOWER(ua.os) LIKE :search").append(esc)
+                    .append(" OR LOWER(ua.deviceType) LIKE :search").append(esc)
+                    .append(")");
+            params.put("search", "%" + escapeLikeLiteral(filter.search().trim().toLowerCase(Locale.ROOT)) + "%");
         }
         if (filter.emailSent() != null) {
             jpql.append(" AND r.emailSent = :emailSent");
@@ -440,23 +469,51 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
     }
 
     @Override
-    public long cleanupOldRecords(int hoursToKeep) {
+    public long cleanupOldRecords(int hoursToKeep, boolean pruneOrphans) {
         if (hoursToKeep < 0) {
             return 0;
         }
         Instant cutoffTime = Instant.ofEpochSecond(Time.currentTime())
                 .minus(Duration.ofHours(hoursToKeep));
-        int deletedLogins = em().createNamedQuery(LoginRecordEntity.Q_CLEANUP)
+        // Delete expired rows in a bounded batch so a large backlog never locks the table or exhausts undo logs
+        List<Long> expiredIds = em().createQuery(
+                        "SELECT r.id FROM LoginRecordEntity r WHERE r.time < :cutoffTime ORDER BY r.time ASC",
+                        Long.class)
                 .setParameter("cutoffTime", cutoffTime)
-                .executeUpdate();
+                .setMaxResults(CLEANUP_BATCH_SIZE)
+                .setHint(AvailableHints.HINT_READ_ONLY, true)
+                .getResultList();
 
-        if (deletedLogins > 0) {
+        int deletedLogins = 0;
+        if (!expiredIds.isEmpty()) {
+            deletedLogins = em().createQuery("DELETE FROM LoginRecordEntity r WHERE r.id IN :ids")
+                    .setParameter("ids", expiredIds)
+                    .executeUpdate();
+        }
+
+        if (pruneOrphans) {
             int deletedUas = em().createNamedQuery(UserAgentEntity.Q_CLEANUP_ORPHANS).executeUpdate();
             int deletedAsns = em().createNamedQuery(AsnEntity.Q_CLEANUP_ORPHANS).executeUpdate();
-            log.debugf("Cleanup deleted %d login(s), %d orphan user-agent(s), %d orphan ASN(s)",
-                    deletedLogins, deletedUas, deletedAsns);
+            if (deletedLogins > 0 || deletedUas > 0 || deletedAsns > 0) {
+                log.debugf("Cleanup deleted %d login(s), %d orphan user-agent(s), %d orphan ASN(s)",
+                        deletedLogins, deletedUas, deletedAsns);
+            }
+        } else if (deletedLogins > 0) {
+            log.debugf("Cleanup deleted %d expired login record(s) (batch cap=%d)", deletedLogins, CLEANUP_BATCH_SIZE);
         }
         return deletedLogins;
+    }
+
+    static String escapeLikeLiteral(String value) {
+        StringBuilder sb = new StringBuilder(value.length() + 4);
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == LIKE_ESCAPE_CHAR || c == '%' || c == '_') {
+                sb.append(LIKE_ESCAPE_CHAR);
+            }
+            sb.append(c);
+        }
+        return sb.toString();
     }
 
     private static boolean hasText(String value) {

@@ -6,6 +6,7 @@ import org.b2code.geoip.CountryResolver;
 import org.b2code.geoip.GeoIpInfo;
 import org.b2code.geoip.GeoIpProvider;
 import org.b2code.persistence.entity.AsnEntity;
+import org.b2code.risk.CidrTrie;
 import org.keycloak.common.util.Environment;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.tracing.TracingProvider;
@@ -52,13 +53,21 @@ public class IpInfoFileProvider implements GeoIpProvider {
             return GeoIpInfo.empty(ipAddress);
         }
 
-        InetAddress inetAddress = resolveAddress(ipAddress);
-        if (inetAddress == null) {
+        byte[] rawBytes = CidrTrie.parseIpLiteral(ipAddress);
+        if (rawBytes == null) {
+            log.debugf("Ignoring non-literal IP address '%s'", ipAddress);
             return GeoIpInfo.empty(ipAddress);
         }
 
-        if (!lookupPrivateAddresses && isLocalOrPrivate(inetAddress)) {
+        if (!lookupPrivateAddresses && CidrTrie.isLocalOrPrivate(rawBytes)) {
             log.debugf("Skipping IPinfo lookup for local/private address '%s'", ipAddress);
+            return GeoIpInfo.empty(ipAddress);
+        }
+
+        InetAddress inetAddress;
+        try {
+            inetAddress = InetAddress.getByAddress(rawBytes);
+        } catch (UnknownHostException e) {
             return GeoIpInfo.empty(ipAddress);
         }
 
@@ -89,23 +98,6 @@ public class IpInfoFileProvider implements GeoIpProvider {
             log.errorf(e, "Error while performing IPinfo Lite lookup for '%s'", ipAddress);
             return GeoIpInfo.empty(ipAddress);
         }
-    }
-
-    private static InetAddress resolveAddress(String ipAddress) {
-        try {
-            return InetAddress.getByName(ipAddress.trim());
-        } catch (UnknownHostException e) {
-            log.warnf("Failed to parse IP address '%s': %s", ipAddress, e.getMessage());
-            return null;
-        }
-    }
-
-    private static boolean isLocalOrPrivate(InetAddress address) {
-        return address.isAnyLocalAddress()
-                || address.isLoopbackAddress()
-                || address.isLinkLocalAddress()
-                || address.isSiteLocalAddress()
-                || address.isMulticastAddress();
     }
 
     private static boolean isDevMode() {

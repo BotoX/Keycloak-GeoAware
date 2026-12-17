@@ -28,6 +28,8 @@ update_ipinfo_mmdb() {
 
   if ! http_code="$(
     curl --silent --show-error --fail --location \
+      --proto '=https' --tlsv1.2 \
+      --max-filesize 157286400 \
       --retry 3 --retry-delay 5 \
       --connect-timeout 15 --max-time 180 \
       "${etag_args[@]}" \
@@ -84,6 +86,8 @@ update_text_feed() {
 
   if ! http_code="$(
     curl --silent --show-error --location \
+      --proto '=https' --tlsv1.2 \
+      --max-filesize 33554432 \
       --retry 3 --retry-delay 5 \
       --connect-timeout 15 --max-time 120 \
       "${etag_args[@]}" \
@@ -118,6 +122,13 @@ update_text_feed() {
   if [[ ! -s "${tmp_file}" ]] || ! head -n 50 "${tmp_file}" | LC_ALL=C grep -Eq "${pattern}"; then
     rm -f "${tmp_file}" "${tmp_etag}"
     echo "Downloaded ${name} failed content validation; keeping existing file." >&2
+    return 1
+  fi
+
+  # Guard against poisoned feeds injecting catch-all prefixes (/0../7 IPv4 or /0../15 IPv6)
+  if LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/0?[0-7]([^0-9]|$)|^[0-9a-fA-F:]+/(0?[0-9]|1[0-5])([^0-9]|$)' "${tmp_file}"; then
+    rm -f "${tmp_file}" "${tmp_etag}"
+    echo "Downloaded ${name} contains an overly broad CIDR prefix (< /8 IPv4 or < /16 IPv6); rejecting feed." >&2
     return 1
   fi
 

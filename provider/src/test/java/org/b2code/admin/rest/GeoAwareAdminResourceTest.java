@@ -6,6 +6,7 @@ import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MultivaluedHashMap;
 import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.StreamingOutput;
 import jakarta.ws.rs.ext.RuntimeDelegate;
 import org.b2code.persistence.entity.AsnEntity;
 import org.b2code.persistence.entity.LoginRecordEntity;
@@ -30,6 +31,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Collections;
@@ -166,13 +168,26 @@ class GeoAwareAdminResourceTest {
     }
 
     @Test
-    void throws404WhenUserMissingInRealm() {
+    void throws404WhenUserMissingInRealmAfterCheckingQueryPermission() {
+        when(auth.users()).thenReturn(userAuth);
         when(session.users()).thenReturn(userProvider);
         when(userProvider.getUserById(realm, "missing")).thenReturn(null);
 
         GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
         assertThrows(NotFoundException.class, () ->
                 resource.getUserLogins("missing", null, null, null, null, null, null, null, null, null, 0, 10));
+        verify(userAuth).requireQuery();
+    }
+
+    @Test
+    void deniesUnauthorizedAdminBeforeCheckingUserExistence() {
+        when(auth.users()).thenReturn(userAuth);
+        doThrow(new jakarta.ws.rs.ForbiddenException("Denied")).when(userAuth).requireQuery();
+
+        GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
+        assertThrows(jakarta.ws.rs.ForbiddenException.class, () ->
+                resource.getUserLogins("missing", null, null, null, null, null, null, null, null, null, 0, 10));
+        verifyNoInteractions(userProvider);
     }
 
     @Test
@@ -191,7 +206,7 @@ class GeoAwareAdminResourceTest {
     }
 
     @Test
-    void exportsAllMatchingUserLoginsAcrossBatchesAsEscapedCsv() {
+    void exportsAllMatchingUserLoginsAcrossBatchesAsEscapedCsv() throws Exception {
         when(session.users()).thenReturn(userProvider);
         when(userProvider.getUserById(realm, "user-1")).thenReturn(user);
         when(user.getId()).thenReturn("user-1");
@@ -229,24 +244,27 @@ class GeoAwareAdminResourceTest {
                 .riskFlags(RiskFlags.NONE)
                 .build();
 
-        // Simulate a full first batch followed by a partial second batch
+        // Simulate a full first batch followed by a partial second batch using keyset cursor
         List<LoginRecordEntity> fullBatch = Collections.nCopies(GeoAwareAdminResource.EXPORT_BATCH_SIZE, first);
-        when(repository.findFiltered(any(), eq(0), eq(GeoAwareAdminResource.EXPORT_BATCH_SIZE))).thenReturn(fullBatch);
-        when(repository.findFiltered(any(), eq(GeoAwareAdminResource.EXPORT_BATCH_SIZE), eq(GeoAwareAdminResource.EXPORT_BATCH_SIZE)))
+        when(repository.findFilteredBatchAfter(any(), isNull(), isNull(), eq(GeoAwareAdminResource.EXPORT_BATCH_SIZE)))
+                .thenReturn(fullBatch);
+        when(repository.findFilteredBatchAfter(any(), eq(first.getTime()), eq(first.getId()), eq(GeoAwareAdminResource.EXPORT_BATCH_SIZE)))
                 .thenReturn(List.of(second));
 
         GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
         Response response = resource.exportUserLogins("user-1", null, null, null, null, null, null, null, null, null);
 
+        verify(userAuth).requireQuery();
         verify(userAuth).requireView(user);
         assertEquals(200, response.getStatus());
         assertEquals("no-store", response.getHeaderString(HttpHeaders.CACHE_CONTROL));
+        assertEquals("nosniff", response.getHeaderString("X-Content-Type-Options"));
         String contentDisposition = response.getHeaderString(HttpHeaders.CONTENT_DISPOSITION);
         assertNotNull(contentDisposition);
         assertTrue(contentDisposition.startsWith("attachment; filename=\"geoaware-logins-jane.doe_uni-graz.at-"));
         assertTrue(contentDisposition.endsWith(".csv\""));
 
-        String csv = new String((byte[]) response.getEntity(), StandardCharsets.UTF_8);
+        String csv = readStreamingCsv(response);
         String[] lines = csv.split("\r\n");
         assertEquals(1 + GeoAwareAdminResource.EXPORT_BATCH_SIZE + 1, lines.length);
         assertEquals("id,timestamp,ipAddress,countryCode,country,asn,asDomain,asName,emailSent,riskFlags,deviceBrowser,deviceOs,deviceOsVersion,deviceType,deviceIsMobile,userAgent", lines[0]);
@@ -255,7 +273,7 @@ class GeoAwareAdminResourceTest {
     }
 
     @Test
-    void returnsUserSummaryAndResolvesRealmLoginsWithUsernames() {
+    void returnsUserSummaryAndResolvesRealmLoginsWithUsernames() throws Exception {
         when(session.users()).thenReturn(userProvider);
         when(userProvider.getUserById(realm, "user-1")).thenReturn(user);
         when(userProvider.getUserByUsername(realm, "jdoe")).thenReturn(user);
@@ -318,13 +336,23 @@ class GeoAwareAdminResourceTest {
         assertEquals(0L, mismatch.total());
         assertTrue(mismatch.items().isEmpty());
 
-        when(repository.findFiltered(any(), eq(0), eq(GeoAwareAdminResource.EXPORT_BATCH_SIZE))).thenReturn(List.of(row));
+        when(repository.findFilteredBatchAfter(any(), isNull(), isNull(), eq(GeoAwareAdminResource.EXPORT_BATCH_SIZE)))
+                .thenReturn(List.of(row));
         Response realmCsvResp = resource.exportRealmLogins(
                 null, "jdoe", "fed-pers", null, null, "AT", null, null, null, null, null, "IMPOSSIBLE_TRAVEL");
         assertEquals(200, realmCsvResp.getStatus());
-        String realmCsv = new String((byte[]) realmCsvResp.getEntity(), StandardCharsets.UTF_8);
+        assertEquals("nosniff", realmCsvResp.getHeaderString("X-Content-Type-Options"));
+        String realmCsv = readStreamingCsv(realmCsvResp);
         assertTrue(realmCsv.startsWith("id,userId,username,federation,timestamp,"));
         assertTrue(realmCsv.contains("99,user-1,jdoe,pers.ad.uni-graz.at,2026-12-16T22:00:00Z,73.15.20.1,US,United States,,,,false,IMPOSSIBLE_TRAVEL,"));
+    }
+
+    private static String readStreamingCsv(Response response) throws Exception {
+        Object entity = response.getEntity();
+        assertInstanceOf(StreamingOutput.class, entity);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ((StreamingOutput) entity).write(out);
+        return out.toString(StandardCharsets.UTF_8);
     }
 
     @Test

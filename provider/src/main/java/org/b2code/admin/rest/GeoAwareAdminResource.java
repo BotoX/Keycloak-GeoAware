@@ -4,7 +4,9 @@ import jakarta.ws.rs.*;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.StreamingOutput;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.jbosslog.JBossLog;
 import org.b2code.persistence.entity.AsnEntity;
 import org.b2code.persistence.entity.LoginRecordEntity;
 import org.b2code.persistence.repository.LoginRecordFilter;
@@ -12,11 +14,16 @@ import org.b2code.persistence.repository.LoginRecordRepository;
 import org.b2code.risk.RiskFlags;
 import org.keycloak.component.ComponentModel;
 import org.keycloak.models.KeycloakSession;
+import org.keycloak.models.KeycloakSessionFactory;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
+import org.keycloak.models.utils.KeycloakModelUtils;
+import org.keycloak.services.resources.admin.AdminAuth;
 import org.keycloak.services.resources.admin.fgap.AdminPermissionEvaluator;
 import org.keycloak.storage.UserStorageProvider;
 
+import java.io.BufferedWriter;
+import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -31,13 +38,16 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Stream;
 
+@JBossLog
 @RequiredArgsConstructor
 public class GeoAwareAdminResource {
 
     public static final int DEFAULT_MAX = 20;
     public static final int MAX_PAGE_SIZE = 100;
+    public static final int MAX_FIRST = 100_000;
     public static final int EXPORT_BATCH_SIZE = 1000;
-    public static final int MAX_REALM_EXPORT_ROWS = 50_000;
+    public static final int MAX_EXPORT_ROWS = 50_000;
+    public static final int MAX_REALM_EXPORT_ROWS = MAX_EXPORT_ROWS;
     private static final String CSV_MEDIA_TYPE = "text/csv; charset=UTF-8";
     private static final String USER_CSV_HEADER =
             "id,timestamp,ipAddress,countryCode,country,asn,asDomain,asName,emailSent,riskFlags,"
@@ -68,11 +78,7 @@ public class GeoAwareAdminResource {
             @QueryParam("first") @DefaultValue("0") int first,
             @QueryParam("max") @DefaultValue("20") int max
     ) {
-        UserModel user = session.users().getUserById(realm, userId);
-        if (user == null) {
-            throw new NotFoundException("User not found");
-        }
-        auth.users().requireView(user);
+        UserModel user = requireViewableUser(userId);
 
         LoginRecordFilter filter = buildFilter(
                 user.getId(), null, null, ipAddress, countryCode, excludeCountryCode, asn, dateFrom, dateTo, search, emailSent, riskFlag);
@@ -83,11 +89,7 @@ public class GeoAwareAdminResource {
     @Path("users/{userId}/summary")
     @Produces(MediaType.APPLICATION_JSON)
     public UserLoginSummaryRepresentation getUserSummary(@PathParam("userId") String userId) {
-        UserModel user = session.users().getUserById(realm, userId);
-        if (user == null) {
-            throw new NotFoundException("User not found");
-        }
-        auth.users().requireView(user);
+        UserModel user = requireViewableUser(userId);
 
         LoginRecordRepository repository = session.getProvider(LoginRecordRepository.class);
         return UserLoginSummaryRepresentation.from(repository.summarizeUser(user.getId()));
@@ -108,20 +110,17 @@ public class GeoAwareAdminResource {
             @QueryParam("emailSent") Boolean emailSent,
             @QueryParam("riskFlag") String riskFlag
     ) {
-        UserModel user = session.users().getUserById(realm, userId);
-        if (user == null) {
-            throw new NotFoundException("User not found");
-        }
-        auth.users().requireView(user);
+        UserModel user = requireViewableUser(userId);
 
         LoginRecordFilter filter = buildFilter(
                 user.getId(), null, null, ipAddress, countryCode, excludeCountryCode, asn, dateFrom, dateTo, search, emailSent, riskFlag);
-        String csv = buildCsvExport(filter, false, Integer.MAX_VALUE);
+        StreamingOutput stream = createCsvStream(filter, false, MAX_EXPORT_ROWS, "user:" + user.getId());
         String filename = buildExportFilename("geoaware-logins-" + safeSlug(user.getUsername(), user.getId()));
 
-        return Response.ok(csv.getBytes(StandardCharsets.UTF_8), CSV_MEDIA_TYPE)
+        return Response.ok(stream, CSV_MEDIA_TYPE)
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"")
                 .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                .header("X-Content-Type-Options", "nosniff")
                 .build();
     }
 
@@ -205,20 +204,43 @@ public class GeoAwareAdminResource {
         auth.users().requireView();
 
         UserLookupResult resolved = resolveOptionalUserFilter(userId, username, federationId);
-        String csv;
+        StreamingOutput stream;
         if (resolved.notFound()) {
-            csv = REALM_CSV_HEADER;
+            String actor = resolveAdminActor();
+            String realmName = realm != null ? realm.getName() : "?";
+            String filterDesc = filterSummary(null, federationId, ipAddress, countryCode, riskFlag);
+            stream = output -> {
+                output.write(REALM_CSV_HEADER.getBytes(StandardCharsets.UTF_8));
+                output.flush();
+                auditCsvExport(realmName, actor, "realm", filterDesc, 0);
+            };
         } else {
             LoginRecordFilter filter = buildFilter(
                     resolved.userId(), realm.getId(), federationId, ipAddress, countryCode, excludeCountryCode, asn, dateFrom, dateTo, search, emailSent, riskFlag);
-            csv = buildCsvExport(filter, true, MAX_REALM_EXPORT_ROWS);
+            String scope = resolved.userId() != null ? "realm:user:" + resolved.userId() : "realm";
+            stream = createCsvStream(filter, true, MAX_EXPORT_ROWS, scope);
         }
         String filename = buildExportFilename("geoaware-realm-" + safeSlug(realm.getName(), "realm"));
 
-        return Response.ok(csv.getBytes(StandardCharsets.UTF_8), CSV_MEDIA_TYPE)
+        return Response.ok(stream, CSV_MEDIA_TYPE)
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"")
                 .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                .header("X-Content-Type-Options", "nosniff")
                 .build();
+    }
+
+    /**
+     * Checks query permission before looking up the user to prevent unauthorized admins from
+     * distinguishing 404 (nonexistent UUID) vs 403 (existing UUID), then enforces per-user view permission.
+     */
+    private UserModel requireViewableUser(String userId) {
+        auth.users().requireQuery();
+        UserModel user = session.users().getUserById(realm, userId);
+        if (user == null) {
+            throw new NotFoundException("User not found");
+        }
+        auth.users().requireView(user);
+        return user;
     }
 
     private record UserLookupResult(String userId, boolean notFound) {
@@ -276,7 +298,7 @@ public class GeoAwareAdminResource {
             boolean includeUserMeta,
             boolean computeTotal
     ) {
-        int clampedFirst = Math.max(0, first);
+        int clampedFirst = Math.min(Math.max(0, first), MAX_FIRST);
         int clampedMax = max <= 0 ? DEFAULT_MAX : Math.min(max, MAX_PAGE_SIZE);
 
         LoginRecordRepository repository = session.getProvider(LoginRecordRepository.class);
@@ -304,6 +326,8 @@ public class GeoAwareAdminResource {
     }
 
     private LoginRecordRepresentation toRepresentation(
+            KeycloakSession activeSession,
+            RealmModel activeRealm,
             LoginRecordEntity entity,
             boolean includeUserMeta,
             Map<String, UserMeta> userMetaCache,
@@ -312,8 +336,17 @@ public class GeoAwareAdminResource {
         if (!includeUserMeta) {
             return LoginRecordRepresentation.fromEntity(entity);
         }
-        UserMeta meta = resolveUserMetaCached(entity.getUserId(), userMetaCache, federationNames);
+        UserMeta meta = resolveUserMetaCached(activeSession, activeRealm, entity.getUserId(), userMetaCache, federationNames);
         return LoginRecordRepresentation.fromEntity(entity, meta.username(), meta.federationId(), meta.federationName());
+    }
+
+    private LoginRecordRepresentation toRepresentation(
+            LoginRecordEntity entity,
+            boolean includeUserMeta,
+            Map<String, UserMeta> userMetaCache,
+            Map<String, String> federationNames
+    ) {
+        return toRepresentation(session, realm, entity, includeUserMeta, userMetaCache, federationNames);
     }
 
     private Map<String, String> loadFederationNameMap() {
@@ -327,6 +360,8 @@ public class GeoAwareAdminResource {
     }
 
     private UserMeta resolveUserMetaCached(
+            KeycloakSession activeSession,
+            RealmModel activeRealm,
             String userId,
             Map<String, UserMeta> cache,
             Map<String, String> federationNames
@@ -335,7 +370,7 @@ public class GeoAwareAdminResource {
             return UserMeta.EMPTY;
         }
         return cache.computeIfAbsent(userId, id -> {
-            UserModel user = session.users().getUserById(realm, id);
+            UserModel user = activeRealm != null ? activeSession.users().getUserById(activeRealm, id) : null;
             if (user == null) {
                 return UserMeta.EMPTY;
             }
@@ -353,28 +388,125 @@ public class GeoAwareAdminResource {
         });
     }
 
-    private String buildCsvExport(LoginRecordFilter filter, boolean includeUserColumns, int maxRows) {
-        LoginRecordRepository repository = session.getProvider(LoginRecordRepository.class);
-        StringBuilder csv = new StringBuilder(includeUserColumns ? REALM_CSV_HEADER : USER_CSV_HEADER);
-        Map<String, UserMeta> userMetaCache = includeUserColumns ? new HashMap<>() : null;
-        Map<String, String> federationNames = includeUserColumns ? loadFederationNameMap() : null;
-        int offset = 0;
+    private record ExportBatch(List<LoginRecordRepresentation> rows, Instant lastTime, Long lastId) {
+    }
 
-        while (offset < maxRows) {
-            int batchLimit = Math.min(EXPORT_BATCH_SIZE, maxRows - offset);
-            List<LoginRecordEntity> batch = repository.findFiltered(filter, offset, batchLimit);
-            if (batch.isEmpty()) {
-                break;
+    private StreamingOutput createCsvStream(
+            LoginRecordFilter filter,
+            boolean includeUserColumns,
+            int maxRows,
+            String scopeLabel
+    ) {
+        // Resolve request-scoped metadata eagerly before returning StreamingOutput, because Quarkus/Keycloak
+        // may close the request KeycloakSession before JAX-RS invokes StreamingOutput.write().
+        KeycloakSessionFactory sessionFactory = session.getKeycloakSessionFactory();
+        String realmId = realm != null ? realm.getId() : null;
+        String realmName = realm != null ? realm.getName() : "?";
+        String actor = resolveAdminActor();
+        Map<String, String> federationNames = includeUserColumns ? loadFederationNameMap() : null;
+        String filterDesc = filterSummary(
+                filter.userId(), filter.federationId(), filter.ipAddress(), filter.countryCode(),
+                filter.riskFlagMask() != null ? String.valueOf(filter.riskFlagMask()) : null);
+
+        return output -> {
+            BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(output, StandardCharsets.UTF_8), 16 * 1024);
+            writer.write(includeUserColumns ? REALM_CSV_HEADER : USER_CSV_HEADER);
+            Map<String, UserMeta> userMetaCache = includeUserColumns ? new HashMap<>() : null;
+            StringBuilder rowBuf = new StringBuilder(512);
+
+            int written = 0;
+            Instant cursorTime = null;
+            Long cursorId = null;
+
+            while (written < maxRows) {
+                int batchLimit = Math.min(EXPORT_BATCH_SIZE, maxRows - written);
+                final Instant batchCursorTime = cursorTime;
+                final Long batchCursorId = cursorId;
+
+                ExportBatch batch = sessionFactory != null
+                        ? KeycloakModelUtils.runJobInTransactionWithResult(sessionFactory, txSession -> {
+                            RealmModel txRealm = realmId != null ? txSession.realms().getRealm(realmId) : null;
+                            return fetchExportBatch(txSession, txRealm, filter, batchCursorTime, batchCursorId,
+                                    batchLimit, includeUserColumns, userMetaCache, federationNames);
+                        })
+                        : fetchExportBatch(session, realm, filter, batchCursorTime, batchCursorId,
+                                batchLimit, includeUserColumns, userMetaCache, federationNames);
+
+                if (batch.rows().isEmpty()) {
+                    break;
+                }
+                for (LoginRecordRepresentation rep : batch.rows()) {
+                    rowBuf.setLength(0);
+                    appendCsvRow(rowBuf, rep, includeUserColumns);
+                    writer.append(rowBuf);
+                    written++;
+                }
+                cursorTime = batch.lastTime();
+                cursorId = batch.lastId();
+                writer.flush();
+                if (batch.rows().size() < batchLimit) {
+                    break;
+                }
             }
-            for (LoginRecordEntity entity : batch) {
-                appendCsvRow(csv, toRepresentation(entity, includeUserColumns, userMetaCache, federationNames), includeUserColumns);
-            }
-            if (batch.size() < batchLimit) {
-                break;
-            }
-            offset += batch.size();
+            writer.flush();
+            auditCsvExport(realmName, actor, scopeLabel, filterDesc, written);
+        };
+    }
+
+    private ExportBatch fetchExportBatch(
+            KeycloakSession activeSession,
+            RealmModel activeRealm,
+            LoginRecordFilter filter,
+            Instant cursorTime,
+            Long cursorId,
+            int batchLimit,
+            boolean includeUserColumns,
+            Map<String, UserMeta> userMetaCache,
+            Map<String, String> federationNames
+    ) {
+        LoginRecordRepository repo = activeSession.getProvider(LoginRecordRepository.class);
+        List<LoginRecordEntity> entities = repo.findFilteredBatchAfter(filter, cursorTime, cursorId, batchLimit);
+        if (entities.isEmpty()) {
+            return new ExportBatch(List.of(), cursorTime, cursorId);
         }
-        return csv.toString();
+        List<LoginRecordRepresentation> reps = new ArrayList<>(entities.size());
+        for (LoginRecordEntity entity : entities) {
+            reps.add(toRepresentation(activeSession, activeRealm, entity, includeUserColumns, userMetaCache, federationNames));
+        }
+        LoginRecordEntity last = entities.getLast();
+        return new ExportBatch(reps, last.getTime(), last.getId());
+    }
+
+    private static void auditCsvExport(String realmName, String actor, String scopeLabel, String filterDesc, int rowsExported) {
+        log.infof("GeoAware CSV export: realm=%s, actor=%s, scope=%s, rows=%d, filters=[%s]",
+                realmName,
+                actor,
+                scopeLabel,
+                rowsExported,
+                filterDesc);
+    }
+
+    private String resolveAdminActor() {
+        try {
+            AdminAuth adminAuth = auth != null ? auth.adminAuth() : null;
+            UserModel actor = adminAuth != null ? adminAuth.getUser() : null;
+            if (actor != null) {
+                return actor.getUsername() != null ? actor.getUsername() + " (" + actor.getId() + ")" : actor.getId();
+            }
+        } catch (Exception ignored) {
+            // Best-effort actor resolution
+        }
+        return "unknown";
+    }
+
+    private static String filterSummary(String userId, String federationId, String ip, String cc, String riskFlag) {
+        List<String> parts = new ArrayList<>(5);
+        if (userId != null && !userId.isBlank()) parts.add("userId=" + userId);
+        if (federationId != null && !federationId.isBlank()) parts.add("federationId=" + federationId);
+        if (ip != null && !ip.isBlank()) parts.add("ip=" + ip);
+        if (cc != null && !cc.isBlank()) parts.add("cc=" + cc);
+        if (riskFlag != null && !riskFlag.isBlank()) parts.add("risk=" + riskFlag);
+        return String.join(", ", parts);
     }
 
     private static void appendCsvRow(StringBuilder csv, LoginRecordRepresentation rep, boolean includeUserColumns) {
