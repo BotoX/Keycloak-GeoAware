@@ -75,7 +75,8 @@ class NetworkIntelAndImpossibleTravelTest {
                 "dataPath", tempDir.toString(),
                 "trustedCidrs", "143.50.0.0/16",
                 "trustedVpnCidrs", "143.50.16.0/24,143.50.50.0/27",
-                "relayAsns", "13335"
+                "relayAsns", "13335,205016",
+                "vpnAsns", "147049,141039"
         ));
 
         FileNetworkIntelProviderFactory factory = new FileNetworkIntelProviderFactory();
@@ -104,10 +105,20 @@ class NetworkIntelAndImpossibleTravelTest {
         assertTrue(appleRelay.relay());
         assertEquals(RiskFlags.RELAY, appleRelay.toRiskFlags());
 
-        // Cloudflare WARP ASN
+        // Cloudflare WARP & Opera Browser VPN ASNs
         NetworkClassification warp = intel.classify("172.71.10.5", 13335L);
         assertTrue(warp.relay());
         assertEquals(RiskFlags.RELAY, warp.toRiskFlags());
+
+        NetworkClassification operaVpn = intel.classify("77.111.246.42", 205016L);
+        assertTrue(operaVpn.relay());
+        assertEquals(RiskFlags.RELAY, operaVpn.toRiskFlags());
+
+        // Configured commercial VPN ASN (PacketHub / NordVPN) even if IP isn't in vpn-ipv4.txt
+        NetworkClassification nordVpn = intel.classify("187.14.248.77", 147049L);
+        assertTrue(nordVpn.vpn());
+        assertFalse(nordVpn.hosting());
+        assertEquals(RiskFlags.VPN, nordVpn.toRiskFlags());
 
         // Commercial VPN in X4BNet (also in datacenter-ipv4.txt) => tagged VPN cleanly (no redundant hosting CIDR)
         NetworkClassification vpnOnly = intel.classify("185.65.134.55", 9009L);
@@ -270,7 +281,7 @@ class NetworkIntelAndImpossibleTravelTest {
                 trRes, now, intel.classify(trRes), fpPhone, List.of(prevAt20m), intel, policy, "TR"::equals).impossibleTravel());
 
         // 8. Intercontinental jump (AT -> US, ~5382 km >= 3000 km) when US IS familiar:
-        //    Flagged on both different AND same User-Agent (protects against Chrome frozen-UA collisions!)
+        //    - Country familiarity + same UA alone STILL flags (protects against Chrome frozen-UA collisions!)
         assertTrue(ImpossibleTravelDetector.evaluate(
                 usRes, now, intel.classify(usRes), fpLaptop, List.of(prevAt20m), intel, policy, "US"::equals).impossibleTravel());
         ImpossibleTravelDetector.DetectionResult familiarDiffDevHit = ImpossibleTravelDetector.evaluate(
@@ -278,6 +289,73 @@ class NetworkIntelAndImpossibleTravelTest {
         assertTrue(familiarDiffDevHit.impossibleTravel());
         assertTrue(familiarDiffDevHit.familiarCountry());
         assertFalse(familiarDiffDevHit.sameDevice());
+
+        // 8a. Intercontinental ASN-level familiarity (home-routed roaming SIM / home ISP):
+        //     - Exact non-hosting ASN familiar + same device => SUPPRESSED
+        //     - Multi-device anchor fallthrough guard: phone in AT (20m ago) + older laptop in AT (30m ago)
+        //       does NOT fall through to older AT laptop anchor once AT->US is explained by sameDevice + familiarAsn
+        //     - Different earlier country (e.g. JP 30m ago) is NOT suppressed by AT's suppression
+        //     - Exact non-hosting ASN familiar + DIFFERENT device => STILL FLAGGED
+        //     - Hosting/VPS IP even with familiar ASN + same device => STILL FLAGGED
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                usRes, now, intel.classify(usRes), fpLaptop, List.of(prevAt20m), intel, policy,
+                "US"::equals, (asn, cc) -> Long.valueOf(7922L).equals(asn) && "US".equals(cc)).impossibleTravel());
+        LoginRecordEntity prevAtPhone20m = LoginRecordEntity.builder()
+                .id(101L)
+                .userId("user-1")
+                .time(now.minus(20, ChronoUnit.MINUTES))
+                .ipAddress("80.109.10.5")
+                .countryCode("AT")
+                .userAgent(uaPhone)
+                .riskFlags(RiskFlags.NONE)
+                .build();
+        LoginRecordEntity prevAtLaptop30m = LoginRecordEntity.builder()
+                .id(100L)
+                .userId("user-1")
+                .time(now.minus(30, ChronoUnit.MINUTES))
+                .ipAddress("143.50.10.10")
+                .countryCode("AT")
+                .userAgent(uaLaptop)
+                .riskFlags(RiskFlags.NONE)
+                .build();
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                usRes, now, intel.classify(usRes), fpPhone, List.of(prevAtPhone20m, prevAtLaptop30m), intel, policy,
+                "US"::equals, (asn, cc) -> Long.valueOf(7922L).equals(asn) && "US".equals(cc)).impossibleTravel());
+        // Regional same-device suppression (<1500 km, AT->GB) also does not fall through to older AT laptop anchor
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                gbRes, now, intel.classify(gbRes), fpPhone, List.of(prevAtPhone20m, prevAtLaptop30m), intel, policy,
+                cc -> false).impossibleTravel());
+        // Older anchor in a DIFFERENT country (ZA, >10000 km from US) still triggers ZA->US even when AT->US was suppressed
+        LoginRecordEntity prevZaLaptop30m = LoginRecordEntity.builder()
+                .id(102L)
+                .userId("user-1")
+                .time(now.minus(30, ChronoUnit.MINUTES))
+                .ipAddress("41.13.10.5")
+                .countryCode("ZA")
+                .userAgent(uaLaptop)
+                .riskFlags(RiskFlags.NONE)
+                .build();
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                usRes, now, intel.classify(usRes), fpPhone, List.of(prevAtPhone20m, prevZaLaptop30m), intel, policy,
+                "US"::equals, (asn, cc) -> Long.valueOf(7922L).equals(asn) && "US".equals(cc)).impossibleTravel());
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                usRes, now, intel.classify(usRes), fpPhone, List.of(prevAt20m), intel, policy,
+                "US"::equals, (asn, cc) -> Long.valueOf(7922L).equals(asn) && "US".equals(cc)).impossibleTravel());
+        GeoIpInfo usHosting = new GeoIpInfo("52.10.5.6", "US", "United States", 16509L, "amazonaws.com", "Amazon");
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                usHosting, now, intel.classify(usHosting), fpLaptop, List.of(prevAt20m), intel, policy,
+                "US"::equals, (asn, cc) -> Long.valueOf(16509L).equals(asn) && "US".equals(cc)).impossibleTravel());
+
+        // 8b. Default relay/VPN ASNs (Opera AS205016, PacketHub/NordVPN AS147049) are excluded from impossible travel
+        GeoIpInfo usOpera = new GeoIpInfo("77.111.246.42", "US", "United States", 205016L, "opera.com", "Opera Software");
+        assertTrue(intel.classify(usOpera).relay());
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                usOpera, now, intel.classify(usOpera), fpPhone, List.of(prevAt20m), intel, policy, cc -> false).impossibleTravel());
+
+        GeoIpInfo usNord = new GeoIpInfo("187.14.248.77", "US", "United States", 147049L, "packethub.net", "PacketHub");
+        assertTrue(intel.classify(usNord).vpn());
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                usNord, now, intel.classify(usNord), fpPhone, List.of(prevAt20m), intel, policy, cc -> false).impossibleTravel());
 
         // 8b. Split RU box: AT -> RU (20 min, different device) is now detected!
         GeoIpInfo ruRes = new GeoIpInfo("95.165.10.1", "RU", "Russia", 12389L, "rt.ru", "Rostelecom");

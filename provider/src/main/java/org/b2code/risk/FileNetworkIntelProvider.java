@@ -14,6 +14,7 @@ public class FileNetworkIntelProvider implements NetworkIntelProvider {
     private final CidrTrie trustedVpnCidrs;
     private final Set<Long> trustedAsns;
     private final Set<Long> relayAsns;
+    private final Set<Long> vpnAsns;
     private final Set<String> ignoredTargetCountries;
     private final ImpossibleTravelPolicy impossibleTravelPolicy;
 
@@ -23,6 +24,7 @@ public class FileNetworkIntelProvider implements NetworkIntelProvider {
             CidrTrie trustedVpnCidrs,
             Set<Long> trustedAsns,
             Set<Long> relayAsns,
+            Set<Long> vpnAsns,
             Set<String> ignoredTargetCountries,
             ImpossibleTravelPolicy impossibleTravelPolicy
     ) {
@@ -31,6 +33,7 @@ public class FileNetworkIntelProvider implements NetworkIntelProvider {
         this.trustedVpnCidrs = trustedVpnCidrs != null ? trustedVpnCidrs : new CidrTrie();
         this.trustedAsns = trustedAsns;
         this.relayAsns = relayAsns;
+        this.vpnAsns = vpnAsns != null ? vpnAsns : Set.of();
         this.ignoredTargetCountries = ignoredTargetCountries;
         this.impossibleTravelPolicy = impossibleTravelPolicy != null
                 ? impossibleTravelPolicy
@@ -62,9 +65,10 @@ public class FileNetworkIntelProvider implements NetworkIntelProvider {
             return new NetworkClassification(false, false, true, false, false);
         }
 
-        boolean vpn = ipBytes != null && feeds.vpnCidrs().containsBytes(ipBytes);
+        boolean vpn = (asn != null && vpnAsns.contains(asn))
+                || (ipBytes != null && feeds.vpnCidrs().containsBytes(ipBytes));
         boolean hostingCidrMatch = !vpn && ipBytes != null && feeds.hostingCidrs().containsBytes(ipBytes);
-        boolean hostingAsnMatch = asn != null && feeds.hostingAsns().contains(asn);
+        boolean hostingAsnMatch = !vpn && asn != null && feeds.hostingAsns().contains(asn);
         boolean hosting = hostingCidrMatch || hostingAsnMatch;
         return new NetworkClassification(false, false, false, vpn, hosting);
     }

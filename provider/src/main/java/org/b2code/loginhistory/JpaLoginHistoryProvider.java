@@ -94,6 +94,12 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
                                     event.getUserId(),
                                     country,
                                     timestamp.minus(Duration.ofHours(policy.familiarCountryMinAgeHours()))
+                            ),
+                            (asn, country) -> policy.familiarCountryMinAgeHours() > 0 && txRepo.hasCleanAsnHistoryBefore(
+                                    event.getUserId(),
+                                    asn,
+                                    country,
+                                    timestamp.minus(Duration.ofHours(policy.familiarCountryMinAgeHours()))
                             )
                     );
                     if (travel.impossibleTravel()) {
@@ -223,6 +229,12 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
                 policy,
                 country -> policy.familiarCountryMinAgeHours() > 0 && loginRecordRepository.hasCleanCountryHistoryBefore(
                         userId,
+                        country,
+                        now.minus(Duration.ofHours(policy.familiarCountryMinAgeHours()))
+                ),
+                (asn, country) -> policy.familiarCountryMinAgeHours() > 0 && loginRecordRepository.hasCleanAsnHistoryBefore(
+                        userId,
+                        asn,
                         country,
                         now.minus(Duration.ofHours(policy.familiarCountryMinAgeHours()))
                 )

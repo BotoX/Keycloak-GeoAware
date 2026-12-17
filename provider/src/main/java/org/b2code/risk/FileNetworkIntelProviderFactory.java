@@ -40,6 +40,7 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
     private static final String TRUSTED_VPN_CIDRS_PARAM = "trustedVpnCidrs";
     private static final String TRUSTED_ASNS_PARAM = "trustedAsns";
     private static final String RELAY_ASNS_PARAM = "relayAsns";
+    private static final String VPN_ASNS_PARAM = "vpnAsns";
     private static final String IGNORED_TARGET_COUNTRIES_PARAM = "ignoredTargetCountries";
     private static final String IMPOSSIBLE_TRAVEL_MAX_LOOKBACK_HOURS_PARAM = "impossibleTravelMaxLookbackHours";
     private static final String IMPOSSIBLE_TRAVEL_WINDOW_MINUTES_PARAM = "impossibleTravelWindowMinutes";
@@ -56,7 +57,8 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
     static final String DEFAULT_HOSTING_IPV4_FILE = "datacenter-ipv4.txt";
     static final String DEFAULT_HOSTING_IPV6_FILE = "datacenter-ipv6.txt";
     static final String DEFAULT_HOSTING_ASN_FILE = "bad-asn-list.csv";
-    static final String DEFAULT_RELAY_ASNS = "13335"; // Cloudflare WARP
+    static final String DEFAULT_RELAY_ASNS = "13335,205016"; // Cloudflare WARP, Opera Browser VPN (SurfEasy)
+    static final String DEFAULT_VPN_ASNS = "147049,141039"; // PacketHub S.A. (NordVPN / Surfshark)
     static final String DEFAULT_IGNORED_TARGET_COUNTRIES = "AT";
     private static final long DEFAULT_RELOAD_CHECK_INTERVAL_SECONDS = 300L;
     private static final String RELOAD_TASK_NAME = PluginConstants.PLUGIN_NAME + "_NetworkIntelReloadTask";
@@ -86,6 +88,7 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
     private CidrTrie trustedVpnCidrs = new CidrTrie();
     private Set<Long> trustedAsns = Set.of();
     private Set<Long> relayAsns = parseAsnSet(DEFAULT_RELAY_ASNS);
+    private Set<Long> vpnAsns = parseAsnSet(DEFAULT_VPN_ASNS);
     private Set<String> ignoredTargetCountries = parseCountrySet(DEFAULT_IGNORED_TARGET_COUNTRIES);
     private ImpossibleTravelPolicy impossibleTravelPolicy = ImpossibleTravelPolicy.DEFAULT;
     private volatile boolean timerScheduled = false;
@@ -108,6 +111,7 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
                 trustedVpnCidrs,
                 trustedAsns,
                 relayAsns,
+                vpnAsns,
                 ignoredTargetCountries,
                 impossibleTravelPolicy
         );
@@ -120,6 +124,7 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
         this.trustedVpnCidrs = buildConfiguredCidrs(config != null ? config.get(TRUSTED_VPN_CIDRS_PARAM) : null);
         this.trustedAsns = parseAsnSet(config != null ? config.get(TRUSTED_ASNS_PARAM) : null);
         this.relayAsns = parseAsnSet(config != null ? config.get(RELAY_ASNS_PARAM, DEFAULT_RELAY_ASNS) : DEFAULT_RELAY_ASNS);
+        this.vpnAsns = parseAsnSet(config != null ? config.get(VPN_ASNS_PARAM, DEFAULT_VPN_ASNS) : DEFAULT_VPN_ASNS);
         this.ignoredTargetCountries = parseCountrySet(
                 config != null ? config.get(IGNORED_TARGET_COUNTRIES_PARAM, DEFAULT_IGNORED_TARGET_COUNTRIES) : DEFAULT_IGNORED_TARGET_COUNTRIES
         );
@@ -295,13 +300,14 @@ public class FileNetworkIntelProviderFactory extends ServerInfoAwareFactory impl
             hostingV6Sig = newHostingV6Sig;
             hostingAsnSig = newHostingAsnSig;
 
-            log.infof("Loaded GeoAware network intel feeds from '%s': relayCidrs=%d, vpnCidrs=%d, hostingCidrs=%d, hostingAsns=%d, relayAsns=%d, trustedCidrs=%d, trustedVpnCidrs=%d",
+            log.infof("Loaded GeoAware network intel feeds from '%s': relayCidrs=%d, vpnCidrs=%d, hostingCidrs=%d, hostingAsns=%d, relayAsns=%d, vpnAsns=%d, trustedCidrs=%d, trustedVpnCidrs=%d",
                     dir.toAbsolutePath(),
                     nextRelay.size(),
                     nextVpn.size(),
                     nextHostingCidrs.size(),
                     nextHostingAsns.size(),
                     relayAsns.size(),
+                    vpnAsns.size(),
                     trustedCidrs.size(),
                     trustedVpnCidrs.size());
         }

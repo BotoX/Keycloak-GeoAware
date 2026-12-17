@@ -66,7 +66,8 @@ BUILTIN_PRIVATE_CIDRS = (
     "fe80::/10",
 )
 
-DEFAULT_RELAY_ASNS = "13335"  # Cloudflare WARP
+DEFAULT_RELAY_ASNS = "13335,205016"  # Cloudflare WARP, Opera Browser VPN (SurfEasy)
+DEFAULT_VPN_ASNS = "147049,141039"  # PacketHub S.A. (NordVPN / Surfshark)
 DEFAULT_IGNORED_TARGET_COUNTRIES = "AT"
 DEFAULT_MAX_LOOKBACK_HOURS = 24
 DEFAULT_MAX_SPEED_KMH = 900.0
@@ -579,13 +580,28 @@ def flush_updates(
     return flushed
 
 
+def format_risk_flags(flags: int) -> str:
+    names: list[str] = []
+    if flags & FLAG_IMPOSSIBLE_TRAVEL:
+        names.append("IMPOSSIBLE_TRAVEL")
+    if flags & FLAG_VPN:
+        names.append("VPN")
+    if flags & FLAG_HOSTING:
+        names.append("HOSTING")
+    if flags & FLAG_RELAY:
+        names.append("RELAY")
+    return ",".join(names) if names else "NONE"
+
+
 def evaluate_impossible_travel(
     ts: int,
     cc: str,
+    asn_val: int,
     ua_id: int,
     is_hosting: bool,
     recent_valid: collections.deque[tuple[int, str, int]],
     earliest_clean_ts: dict[str, int],
+    earliest_clean_asn_ts: dict[tuple[int, str], int],
     ignored_target_countries: set[str],
     lookback_seconds: int,
     max_speed_kmh: float,
@@ -593,21 +609,25 @@ def evaluate_impossible_travel(
     familiar_age_seconds: int,
     familiar_diff_dev_min_km: float,
     same_dev_min_km: float,
-) -> tuple[bool, str, int, float, float, bool, bool]:
+) -> tuple[bool, str, int, float, float, bool, bool, bool]:
     """Mirror of org.b2code.risk.ImpossibleTravelDetector.evaluate."""
     if not cc or not recent_valid:
-        return (False, "", -1, 0.0, 0.0, False, False)
+        return (False, "", -1, 0.0, 0.0, False, False, False)
     if not is_hosting and cc in ignored_target_countries:
-        return (False, "", -1, 0.0, 0.0, False, False)
+        return (False, "", -1, 0.0, 0.0, False, False, False)
 
     window_start = ts - lookback_seconds
     familiar_cache: bool | None = None
+    familiar_asn_cache: bool | None = None
+    suppressed_from_countries: set[str] = set()
 
     for prev_ts, prev_cc, prev_ua_id in reversed(recent_valid):
         if prev_ts > ts or prev_ts < window_start:
             continue
         if prev_cc == cc:
-            return (False, "", -1, 0.0, 0.0, False, False)
+            return (False, "", -1, 0.0, 0.0, False, False, False)
+        if prev_cc in suppressed_from_countries:
+            continue
 
         delta_sec = max(0, ts - prev_ts)
         dist_km = min_country_distance_km(prev_cc, cc)
@@ -633,16 +653,29 @@ def evaluate_impossible_travel(
                 familiar_cache = False
         familiar = familiar_cache
 
+        if familiar_asn_cache is None:
+            if familiar_age_seconds > 0 and asn_val > 0:
+                first_clean_asn = earliest_clean_asn_ts.get((asn_val, cc))
+                familiar_asn_cache = first_clean_asn is not None and first_clean_asn < (ts - familiar_age_seconds)
+            else:
+                familiar_asn_cache = False
+        familiar_asn = familiar_asn_cache
+
         if not is_hosting:
             if familiar:
                 if dist_km < 0.0 or dist_km < familiar_diff_dev_min_km:
+                    suppressed_from_countries.add(prev_cc)
+                    continue
+                if same_device and familiar_asn:
+                    suppressed_from_countries.add(prev_cc)
                     continue
             elif same_device and dist_km >= 0.0 and same_dev_min_km > 0.0 and dist_km < same_dev_min_km:
+                suppressed_from_countries.add(prev_cc)
                 continue
 
-        return (True, prev_cc, delta_sec, max(0.0, dist_km), implied_speed, same_device, familiar)
+        return (True, prev_cc, delta_sec, max(0.0, dist_km), implied_speed, same_device, familiar, familiar_asn)
 
-    return (False, "", -1, 0.0, 0.0, False, False)
+    return (False, "", -1, 0.0, 0.0, False, False, False)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -657,7 +690,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--trusted-cidrs", default="", help="Comma-separated physical campus CIDRs (e.g. 143.50.0.0/16) — valid impossible-travel anchors")
     p.add_argument("--trusted-vpn-cidrs", default="", help="Comma-separated institutional VPN pool CIDRs (excluded from impossible travel)")
     p.add_argument("--trusted-asns", default="", help="Comma-separated trusted campus ASNs (e.g. 1114)")
-    p.add_argument("--relay-asns", default=DEFAULT_RELAY_ASNS, help="Comma-separated privacy relay ASNs (default: 13335)")
+    p.add_argument("--relay-asns", default=DEFAULT_RELAY_ASNS, help=f"Comma-separated privacy relay ASNs (default: {DEFAULT_RELAY_ASNS})")
+    p.add_argument("--vpn-asns", default=DEFAULT_VPN_ASNS, help=f"Comma-separated commercial VPN ASNs (default: {DEFAULT_VPN_ASNS})")
     p.add_argument("--ignored-target-countries", default=DEFAULT_IGNORED_TARGET_COUNTRIES, help="Comma-separated countries never flagged as impossible-travel target (default: AT)")
     p.add_argument("--max-lookback-hours", type=int, default=DEFAULT_MAX_LOOKBACK_HOURS, help="Max lookback window in hours for distance/speed check (default: 24)")
     p.add_argument("--window-minutes", type=int, default=None, help="Optional override of max lookback window in minutes")
@@ -709,6 +743,7 @@ def main(argv: list[str] | None = None) -> int:
     hosting_asns = load_asn_file(data_dir / "bad-asn-list.csv")
     trusted_asns = parse_asn_list(args.trusted_asns)
     relay_asns = parse_asn_list(args.relay_asns)
+    vpn_asns = parse_asn_list(args.vpn_asns)
     ignored_target_countries = parse_country_set(args.ignored_target_countries)
 
     if args.window_minutes is not None and args.window_minutes > 0:
@@ -725,7 +760,8 @@ def main(argv: list[str] | None = None) -> int:
         f"Loaded feeds from {data_dir}: "
         f"trustedCidrs={trusted_cidrs.count}, trustedVpnCidrs={trusted_vpn_cidrs.count}, trustedAsns={len(trusted_asns)}, "
         f"relayCidrs={relay_cidrs.count}, vpnCidrs={vpn_cidrs.count}, "
-        f"hostingCidrs={hosting_cidrs.count}, hostingAsns={len(hosting_asns)}, relayAsns={len(relay_asns)}",
+        f"hostingCidrs={hosting_cidrs.count}, hostingAsns={len(hosting_asns)}, "
+        f"relayAsns={len(relay_asns)}, vpnAsns={len(vpn_asns)}",
         file=sys.stderr,
     )
     print(
@@ -756,9 +792,9 @@ def main(argv: list[str] | None = None) -> int:
         elif (asn_val and asn_val in relay_asns) or relay_cidrs.contains_ip(ip_obj):
             res = (False, False, True, False, False)
         else:
-            is_vpn = vpn_cidrs.contains_ip(ip_obj)
-            is_hosting = (not is_vpn and hosting_cidrs.contains_ip(ip_obj)) or (
-                asn_val != 0 and asn_val in hosting_asns
+            is_vpn = (asn_val != 0 and asn_val in vpn_asns) or vpn_cidrs.contains_ip(ip_obj)
+            is_hosting = not is_vpn and (
+                hosting_cidrs.contains_ip(ip_obj) or (asn_val != 0 and asn_val in hosting_asns)
             )
             res = (False, False, False, is_vpn, is_hosting)
 
@@ -808,6 +844,9 @@ def main(argv: list[str] | None = None) -> int:
     count_hosting = 0
     count_relay = 0
     jump_pairs: collections.Counter[str] = collections.Counter()
+    jump_users: collections.Counter[str] = collections.Counter()
+    jump_asns: collections.Counter[int] = collections.Counter()
+    jump_asns_hosting: collections.Counter[int] = collections.Counter()
     samples: list[str] = []
 
     pending_by_flag: dict[int, list[int]] = collections.defaultdict(list)
@@ -816,6 +855,7 @@ def main(argv: list[str] | None = None) -> int:
     current_user = None
     recent_valid: collections.deque[tuple[int, str, int]] = collections.deque(maxlen=RECENT_LOGINS_LOOKBACK_LIMIT)
     earliest_clean_ts: dict[str, int] = {}
+    earliest_clean_asn_ts: dict[tuple[int, str], int] = {}
 
     assert reader_proc.stdout is not None
     for line in reader_proc.stdout:
@@ -836,6 +876,7 @@ def main(argv: list[str] | None = None) -> int:
             current_user = user_id
             recent_valid.clear()
             earliest_clean_ts.clear()
+            earliest_clean_asn_ts.clear()
 
         trusted, trusted_vpn, relay, vpn, hosting = classify(ip_str, asn_val)
         flags = FLAG_NONE
@@ -852,13 +893,15 @@ def main(argv: list[str] | None = None) -> int:
         # Match ImpossibleTravelDetector.java: institutional VPN (trusted_vpn), relay, and commercial VPN
         # are excluded; physical campus (trusted && !trusted_vpn) stays as a valid physical anchor/target.
         if cc and not trusted_vpn and not relay and not vpn:
-            hit, prev_cc, delta_sec, dist_km, implied_speed, same_dev, familiar = evaluate_impossible_travel(
+            hit, prev_cc, delta_sec, dist_km, implied_speed, same_dev, familiar, familiar_asn = evaluate_impossible_travel(
                 ts=ts,
                 cc=cc,
+                asn_val=asn_val,
                 ua_id=ua_id,
                 is_hosting=hosting,
                 recent_valid=recent_valid,
                 earliest_clean_ts=earliest_clean_ts,
+                earliest_clean_asn_ts=earliest_clean_asn_ts,
                 ignored_target_countries=ignored_target_countries,
                 lookback_seconds=lookback_seconds,
                 max_speed_kmh=max_speed_kmh,
@@ -872,6 +915,10 @@ def main(argv: list[str] | None = None) -> int:
                 count_impossible += 1
                 pair = f"{prev_cc}->{cc}"
                 jump_pairs[pair] += 1
+                jump_users[user_id] += 1
+                jump_asns[asn_val] += 1
+                if hosting:
+                    jump_asns_hosting[asn_val] += 1
                 if len(samples) < args.sample_limit:
                     iso = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                     delta_min = delta_sec // 60
@@ -879,14 +926,18 @@ def main(argv: list[str] | None = None) -> int:
                     samples.append(
                         f"  id={row_id} user={user_id} {iso} {prev_cc}->{cc} "
                         f"(dist={dist_km:.0f}km, delta={delta_min}m, speed={speed_txt}, "
-                        f"sameDev={'yes' if same_dev else 'no'}, familiar={'yes' if familiar else 'no'}) "
-                        f"ip={ip_str} asn=AS{asn_val}"
+                        f"sameDev={'yes' if same_dev else 'no'}, familiar={'yes' if familiar else 'no'}, "
+                        f"familiarAsn={'yes' if familiar_asn else 'no'}) "
+                        f"flags={format_risk_flags(flags)} ip={ip_str} asn=AS{asn_val}"
                     )
             recent_valid.append((ts, cc, ua_id))
 
-        # Track earliest clean (RISK_FLAGS = 0) login per country for historical familiarity
-        if cc and flags == FLAG_NONE and cc not in earliest_clean_ts:
-            earliest_clean_ts[cc] = ts
+        # Track earliest clean (RISK_FLAGS = 0) login per country and per (ASN, country) for familiarity
+        if cc and flags == FLAG_NONE:
+            if cc not in earliest_clean_ts:
+                earliest_clean_ts[cc] = ts
+            if asn_val > 0 and (asn_val, cc) not in earliest_clean_asn_ts:
+                earliest_clean_asn_ts[(asn_val, cc)] = ts
 
         if flags != existing_flags:
             changed_rows += 1
@@ -941,6 +992,18 @@ def main(argv: list[str] | None = None) -> int:
         print("\nTop impossible-travel country pairs:")
         for pair, cnt in jump_pairs.most_common(15):
             print(f"  {pair:8s} : {cnt:,}")
+
+    if jump_users:
+        print(f"\nTop 10 users by impossible-travel count (distinct users: {len(jump_users):,}):")
+        for uid, cnt in jump_users.most_common(10):
+            print(f"  {uid} : {cnt:,}")
+
+    if jump_asns:
+        print("\nTop 10 ASNs in impossible-travel events:")
+        for asn_num, cnt in jump_asns.most_common(10):
+            hosting_cnt = jump_asns_hosting.get(asn_num, 0)
+            hosting_note = f" ({hosting_cnt:,} HOSTING)" if hosting_cnt else ""
+            print(f"  AS{asn_num:<8d} : {cnt:,}{hosting_note}")
 
     if samples:
         print(f"\nSample impossible-travel events (first {len(samples)}):")

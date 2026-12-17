@@ -43,6 +43,16 @@ public interface LoginRecordRepository extends Provider {
         return false;
     }
 
+    /**
+     * Returns true when the user has at least one clean ({@code RISK_FLAGS = 0}) login
+     * from {@code asn} in {@code countryCode} strictly before {@code beforeTime}. Used to
+     * recognize familiar non-hosting roaming carriers or home academic networks across
+     * continents when the device also matches.
+     */
+    default boolean hasCleanAsnHistoryBefore(String userId, Long asn, String countryCode, Instant beforeTime) {
+        return false;
+    }
+
     List<LoginRecordEntity> findRecentLogins(String userId, Instant since, int maxResults);
 
     UserLoginSummary summarizeUser(String userId);

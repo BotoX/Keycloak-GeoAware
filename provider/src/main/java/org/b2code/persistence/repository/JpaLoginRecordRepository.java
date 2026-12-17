@@ -180,6 +180,33 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
     }
 
     @Override
+    public boolean hasCleanAsnHistoryBefore(String userId, Long asn, String countryCode, Instant beforeTime) {
+        if (userId == null || userId.isBlank()
+                || asn == null
+                || countryCode == null || countryCode.isBlank()
+                || beforeTime == null) {
+            return false;
+        }
+        Boolean result = em().createQuery(
+                        "SELECT CASE WHEN EXISTS ("
+                                + "SELECT 1 FROM LoginRecordEntity r "
+                                + "WHERE r.userId = :userId "
+                                + "AND r.asn.asn = :asn "
+                                + "AND r.countryCode = :countryCode "
+                                + "AND r.time < :beforeTime "
+                                + "AND r.riskFlags = 0"
+                                + ") THEN true ELSE false END",
+                        Boolean.class)
+                .setParameter("userId", userId.trim())
+                .setParameter("asn", asn)
+                .setParameter("countryCode", countryCode.trim().toUpperCase(Locale.ROOT))
+                .setParameter("beforeTime", beforeTime)
+                .setHint(AvailableHints.HINT_READ_ONLY, true)
+                .getSingleResult();
+        return Boolean.TRUE.equals(result);
+    }
+
+    @Override
     public List<LoginRecordEntity> findRecentLogins(String userId, Instant since, int maxResults) {
         if (userId == null || userId.isBlank() || since == null || maxResults <= 0) {
             return List.of();

@@ -389,12 +389,18 @@ class JpaLoginRecordRepositoryTest {
         assertEquals("AT", summary.countries().getFirst());
         assertEquals(3, summary.countries().size());
 
-        // Historical clean country familiarity lookup
+        // Historical clean country & ASN familiarity lookups
         assertTrue(repository.hasCleanCountryHistoryBefore("user-1", "AT", base.plus(5, ChronoUnit.MINUTES)));
         assertFalse(repository.hasCleanCountryHistoryBefore("user-1", "AT", base));
         // US and NL rows have non-zero RISK_FLAGS (IMPOSSIBLE_TRAVEL / VPN) so they do not count as clean familiarity
         assertFalse(repository.hasCleanCountryHistoryBefore("user-1", "US", base.plus(2, ChronoUnit.DAYS)));
         assertFalse(repository.hasCleanCountryHistoryBefore("user-1", "NL", base.plus(2, ChronoUnit.DAYS)));
+
+        assertTrue(repository.hasCleanAsnHistoryBefore("user-1", 1205L, "AT", base.plus(5, ChronoUnit.MINUTES)));
+        assertFalse(repository.hasCleanAsnHistoryBefore("user-1", 1205L, "AT", base));
+        assertFalse(repository.hasCleanAsnHistoryBefore("user-1", 1205L, "US", base.plus(2, ChronoUnit.DAYS)));
+        assertFalse(repository.hasCleanAsnHistoryBefore("user-1", 7922L, "US", base.plus(2, ChronoUnit.DAYS)));
+        assertFalse(repository.hasCleanAsnHistoryBefore("user-1", null, "AT", base.plus(2, ChronoUnit.DAYS)));
     }
 
     private static DeviceRepresentation device(String os, String osVersion, String browser, String deviceType, boolean mobile) {

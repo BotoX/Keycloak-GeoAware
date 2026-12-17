@@ -5,7 +5,10 @@ import org.b2code.persistence.entity.LoginRecordEntity;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
 /**
@@ -57,6 +60,30 @@ public final class ImpossibleTravelDetector {
             ImpossibleTravelPolicy policy,
             Predicate<String> familiarCountryLookup
     ) {
+        return evaluate(
+                currentGeo,
+                currentTime,
+                currentClassification,
+                currentDevice,
+                recentLogins,
+                networkIntel,
+                policy,
+                familiarCountryLookup,
+                null
+        );
+    }
+
+    public static DetectionResult evaluate(
+            GeoIpInfo currentGeo,
+            Instant currentTime,
+            NetworkClassification currentClassification,
+            DeviceFingerprint currentDevice,
+            List<LoginRecordEntity> recentLogins,
+            NetworkIntelProvider networkIntel,
+            ImpossibleTravelPolicy policy,
+            Predicate<String> familiarCountryLookup,
+            BiPredicate<Long, String> familiarAsnLookup
+    ) {
         if (currentGeo == null || currentTime == null || recentLogins == null || recentLogins.isEmpty()) {
             return DetectionResult.NONE;
         }
@@ -90,6 +117,9 @@ public final class ImpossibleTravelDetector {
         Instant windowStart = currentTime.minus(Duration.ofMinutes(lookbackMinutes));
 
         Boolean familiarCache = null;
+        Boolean familiarAsnCache = null;
+        Long currentAsn = currentGeo.asn();
+        Set<String> suppressedFromCountries = null;
 
         // recentLogins are ordered newest-first
         for (LoginRecordEntity prev : recentLogins) {
@@ -110,6 +140,9 @@ public final class ImpossibleTravelDetector {
             // Already logged in from the destination country more recently than any earlier anchor
             if (prevCountry.equals(currentCountry)) {
                 return DetectionResult.NONE;
+            }
+            if (suppressedFromCountries != null && suppressedFromCountries.contains(prevCountry)) {
+                continue;
             }
 
             long deltaSeconds = Math.max(0L, Duration.between(prev.getTime(), currentTime).getSeconds());
@@ -149,15 +182,40 @@ public final class ImpossibleTravelDetector {
             if (!classification.hosting()) {
                 if (familiar) {
                     // Regional familiarity suppresses roaming noise (< familiarDiffDeviceMinDistanceKm).
-                    // Intercontinental jumps (>= 3000 km) are NOT suppressed solely on User-Agent equality
-                    // because modern frozen User-Agents (Chrome UA Reduction) collide across millions of users.
+                    // Intercontinental jumps (>= 3000 km) are NOT suppressed solely on country + UA equality
+                    // because modern frozen User-Agents collide across millions of users — UNLESS the user
+                    // also has clean history (>24h old) on this exact non-hosting, non-VPN ASN in this
+                    // country AND the device matches (e.g. home-routed roaming SIM or home university network).
                     if (distanceKm < 0.0 || distanceKm < effectivePolicy.familiarDiffDeviceMinDistanceKm()) {
+                        if (suppressedFromCountries == null) {
+                            suppressedFromCountries = new HashSet<>();
+                        }
+                        suppressedFromCountries.add(prevCountry);
                         continue;
+                    }
+                    if (sameDevice
+                            && currentAsn != null
+                            && effectivePolicy.familiarCountryMinAgeHours() > 0
+                            && familiarAsnLookup != null) {
+                        if (familiarAsnCache == null) {
+                            familiarAsnCache = familiarAsnLookup.test(currentAsn, currentCountry);
+                        }
+                        if (familiarAsnCache) {
+                            if (suppressedFromCountries == null) {
+                                suppressedFromCountries = new HashSet<>();
+                            }
+                            suppressedFromCountries.add(prevCountry);
+                            continue;
+                        }
                     }
                 } else if (sameDevice
                         && distanceKm >= 0.0
                         && effectivePolicy.sameDeviceMinDistanceKm() > 0.0
                         && distanceKm < effectivePolicy.sameDeviceMinDistanceKm()) {
+                    if (suppressedFromCountries == null) {
+                        suppressedFromCountries = new HashSet<>();
+                    }
+                    suppressedFromCountries.add(prevCountry);
                     continue;
                 }
             }
