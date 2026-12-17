@@ -1,0 +1,312 @@
+package org.b2code.risk;
+
+import org.b2code.geoip.GeoIpInfo;
+import org.b2code.persistence.entity.AsnEntity;
+import org.b2code.persistence.entity.LoginRecordEntity;
+import org.b2code.persistence.entity.UserAgentEntity;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.keycloak.Config;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class NetworkIntelAndImpossibleTravelTest {
+
+    @Test
+    void cidrTrieMatchesIpv4Ipv6AndIpv4Mapped() {
+        CidrTrie trie = new CidrTrie();
+        assertTrue(trie.addCidr("143.50.0.0/16"));
+        assertTrue(trie.addCidr("185.65.134.12"));
+        assertTrue(trie.addCidr("2a09:bac0::/29"));
+        assertFalse(trie.addCidr("not-a-cidr"));
+        assertFalse(trie.addCidr("example.com/24"));
+
+        assertTrue(trie.contains("143.50.10.10"));
+        assertTrue(trie.contains("::ffff:143.50.10.10"));
+        assertTrue(trie.contains("185.65.134.12"));
+        assertFalse(trie.contains("185.65.134.13"));
+        assertTrue(trie.contains("2a09:bac1:1234::1"));
+        assertFalse(trie.contains("2001:db8::1"));
+        assertFalse(trie.contains("hostname.uni-graz.at"));
+    }
+
+    @Test
+    void loadsFeedsFromDiskAndClassifiesTrustedRelayVpnHosting(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("icloud-private-relay.csv"), """
+                # Apple iCloud Private Relay
+                104.28.10.0/24,AT,AT-6,Graz,
+                2a09:bac0:1000::/48,DE,DE-BY,Munich,
+                """);
+        Files.writeString(tempDir.resolve("vpn-ipv4.txt"), """
+                # X4BNet VPN
+                185.65.134.0/24
+                """);
+        Files.writeString(tempDir.resolve("datacenter-ipv4.txt"), """
+                # X4BNet Datacenter (superset of VPN + hosting)
+                185.65.134.0/24
+                52.10.0.0/16
+                """);
+        Files.writeString(tempDir.resolve("bad-asn-list.csv"), """
+                ASN,Entity
+                AS24940,Hetzner Online GmbH
+                """);
+
+        Config.Scope scope = mockScope(Map.of(
+                "dataPath", tempDir.toString(),
+                "trustedCidrs", "143.50.0.0/16",
+                "relayAsns", "13335"
+        ));
+
+        FileNetworkIntelProviderFactory factory = new FileNetworkIntelProviderFactory();
+        factory.init(scope);
+        factory.postInit(null);
+        NetworkIntelProvider intel = factory.create(null);
+
+        // Trusted campus CIDR overrides everything
+        NetworkClassification campus = intel.classify("143.50.10.10", 16509L);
+        assertTrue(campus.trusted());
+        assertEquals(RiskFlags.NONE, campus.toRiskFlags());
+
+        // Apple iCloud Private Relay CIDR
+        NetworkClassification appleRelay = intel.classify("104.28.10.42", 16509L);
+        assertTrue(appleRelay.relay());
+        assertEquals(RiskFlags.RELAY, appleRelay.toRiskFlags());
+
+        // Cloudflare WARP ASN
+        NetworkClassification warp = intel.classify("172.71.10.5", 13335L);
+        assertTrue(warp.relay());
+        assertEquals(RiskFlags.RELAY, warp.toRiskFlags());
+
+        // Commercial VPN in X4BNet (also in datacenter-ipv4.txt) => tagged VPN cleanly (no redundant hosting CIDR)
+        NetworkClassification vpnOnly = intel.classify("185.65.134.55", 9009L);
+        assertTrue(vpnOnly.vpn());
+        assertFalse(vpnOnly.hosting());
+        assertEquals(RiskFlags.VPN, vpnOnly.toRiskFlags());
+
+        // Non-VPN datacenter CIDR (AWS range from datacenter-ipv4.txt)
+        NetworkClassification aws = intel.classify("52.10.1.1", 16509L);
+        assertFalse(aws.vpn());
+        assertTrue(aws.hosting());
+        assertEquals(RiskFlags.HOSTING, aws.toRiskFlags());
+
+        // Optional custom ASN override (bad-asn-list.csv)
+        NetworkClassification hetzner = intel.classify("116.202.1.5", 24940L);
+        assertFalse(hetzner.vpn());
+        assertTrue(hetzner.hosting());
+        assertEquals(RiskFlags.HOSTING, hetzner.toRiskFlags());
+    }
+
+    @Test
+    void countryGeoBoundingBoxesAreValidAndDistancesMatchGeography() {
+        assertTrue(CountryGeo.allBoxes().size() >= 230);
+        CountryGeo.allBoxes().forEach((cc, boxes) -> {
+            assertEquals(2, cc.length(), "Invalid ISO-2 code: " + cc);
+            assertTrue(boxes.length >= 1, "Empty boxes for " + cc);
+            for (CountryGeo.Box box : boxes) {
+                assertTrue(box.minLat() >= -90.0 && box.maxLat() <= 90.0 && box.minLat() <= box.maxLat(),
+                        "Invalid lat bounds for " + cc + ": " + box);
+                assertTrue(box.minLon() >= -180.0 && box.maxLon() <= 180.0 && box.minLon() <= box.maxLon(),
+                        "Invalid lon bounds for " + cc + ": " + box);
+            }
+            assertEquals(0.0, CountryGeo.minDistanceKm(cc, cc), 0.001);
+        });
+
+        // Symmetry
+        assertEquals(CountryGeo.minDistanceKm("AT", "US"), CountryGeo.minDistanceKm("US", "AT"), 0.001);
+        assertEquals(CountryGeo.minDistanceKm("AT", "JP"), CountryGeo.minDistanceKm("JP", "AT"), 0.001);
+
+        // Regional & intercontinental distance sanity checks
+        assertTrue(CountryGeo.minDistanceKm("AT", "HR") < 200.0, "AT-HR should be short border hop");
+        double atGb = CountryGeo.minDistanceKm("AT", "GB");
+        assertTrue(atGb > 550.0 && atGb < 1000.0, "AT-GB expected ~700km, got " + atGb);
+        double atSe = CountryGeo.minDistanceKm("AT", "SE");
+        assertTrue(atSe > 600.0 && atSe < 1000.0, "AT-SE expected ~705km, got " + atSe);
+        double atTr = CountryGeo.minDistanceKm("AT", "TR");
+        assertTrue(atTr > 700.0 && atTr < 1200.0, "AT-TR expected ~880km, got " + atTr);
+        double atUs = CountryGeo.minDistanceKm("AT", "US");
+        assertTrue(atUs > 5000.0 && atUs < 7000.0, "AT-US expected ~5650km, got " + atUs);
+        double atJp = CountryGeo.minDistanceKm("AT", "JP");
+        assertTrue(atJp > 7000.0 && atJp < 9500.0, "AT-JP expected ~7800km, got " + atJp);
+        double atAu = CountryGeo.minDistanceKm("AT", "AU");
+        assertTrue(atAu > 10500.0 && atAu < 14000.0, "AT-AU expected ~11800km, got " + atAu);
+
+        // Antimeridian check: Alaska (US) & Chukotka (RU) across Bering Strait are < 200km apart
+        assertTrue(CountryGeo.minDistanceKm("US", "RU") < 200.0,
+                "US-RU across Bering Strait should be < 200km");
+        assertEquals(-1.0, CountryGeo.minDistanceKm("AT", "ZZ"));
+    }
+
+    @Test
+    void physicsAndContextAwareImpossibleTravelWorksAcrossAllScenarios(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("icloud-private-relay.csv"), "104.28.10.0/24,US,US-CA,San Jose,\n");
+        Files.writeString(tempDir.resolve("vpn-ipv4.txt"), "185.65.134.0/24\n");
+
+        FileNetworkIntelProviderFactory factory = new FileNetworkIntelProviderFactory();
+        factory.init(mockScope(Map.of(
+                "dataPath", tempDir.toString(),
+                "trustedCidrs", "143.50.0.0/16",
+                "trustedAsns", "1114"
+        )));
+        factory.postInit(null);
+        NetworkIntelProvider intel = factory.create(null);
+        ImpossibleTravelPolicy policy = intel.getImpossibleTravelPolicy();
+
+        UserAgentEntity uaLaptop = UserAgentEntity.from("Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0.0.0", null);
+        UserAgentEntity uaPhone = UserAgentEntity.from("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Safari/604.1", null);
+        DeviceFingerprint fpLaptop = DeviceFingerprint.from(uaLaptop);
+        DeviceFingerprint fpPhone = DeviceFingerprint.from(uaPhone);
+
+        Instant now = Instant.parse("2026-12-16T22:00:00Z");
+        LoginRecordEntity prevAt20m = LoginRecordEntity.builder()
+                .id(1L)
+                .userId("user-1")
+                .time(now.minus(20, ChronoUnit.MINUTES))
+                .ipAddress("80.109.10.5")
+                .countryCode("AT")
+                .asn(AsnEntity.builder().asn(8447L).build())
+                .userAgent(uaLaptop)
+                .riskFlags(RiskFlags.NONE)
+                .build();
+
+        // 1. AT -> US residential in 20 min (different device, unfamiliar) => IMPOSSIBLE TRAVEL
+        GeoIpInfo usRes = new GeoIpInfo("73.15.20.1", "US", "United States", 7922L, "comcast.net", "Comcast");
+        ImpossibleTravelDetector.DetectionResult hit = ImpossibleTravelDetector.evaluate(
+                usRes, now, intel.classify(usRes), fpPhone, List.of(prevAt20m), intel, policy, cc -> false);
+        assertTrue(hit.impossibleTravel());
+        assertEquals("AT", hit.previousCountryCode());
+        assertEquals(1200L, hit.deltaSeconds());
+        assertTrue(hit.minDistanceKm() > 5000.0);
+        assertTrue(hit.impliedSpeedKmh() > 15000.0);
+        assertFalse(hit.sameDevice());
+        assertFalse(hit.familiarCountry());
+
+        // 2. Physics upgrade: AT -> US in 4 hours (240 min) STILL triggers (old 120m missed this!)
+        LoginRecordEntity prevAt4h = LoginRecordEntity.builder()
+                .id(2L)
+                .userId("user-1")
+                .time(now.minus(4, ChronoUnit.HOURS))
+                .ipAddress("80.109.10.5")
+                .countryCode("AT")
+                .userAgent(uaLaptop)
+                .riskFlags(RiskFlags.NONE)
+                .build();
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                usRes, now, intel.classify(usRes), fpPhone, List.of(prevAt4h), intel, policy, cc -> false).impossibleTravel());
+
+        // 3. Physics upgrade: AT -> US in 9 hours (legit transatlantic flight) => NOT flagged
+        LoginRecordEntity prevAt9h = LoginRecordEntity.builder()
+                .id(3L)
+                .userId("user-1")
+                .time(now.minus(9, ChronoUnit.HOURS))
+                .ipAddress("80.109.10.5")
+                .countryCode("AT")
+                .userAgent(uaLaptop)
+                .riskFlags(RiskFlags.NONE)
+                .build();
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                usRes, now, intel.classify(usRes), fpPhone, List.of(prevAt9h), intel, policy, cc -> false).impossibleTravel());
+
+        // 4. Short regional hop: AT -> HR (Graz-Zagreb, < 500 km min distance) => NOT flagged
+        GeoIpInfo hrRes = new GeoIpInfo("93.136.1.10", "HR", "Croatia", 5391L, "t-com.hr", "Hrvatski Telekom");
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                hrRes, now, intel.classify(hrRes), fpPhone, List.of(prevAt20m), intel, policy, cc -> false).impossibleTravel());
+
+        // 5. Device awareness (#2b): AT -> GB (~700 km, unfamiliar)
+        //    - Different device => FLAGGED
+        //    - Same exact device (< 1500 km regional) => SUPPRESSED
+        GeoIpInfo gbRes = new GeoIpInfo("81.2.69.142", "GB", "United Kingdom", 5089L, "virginmedia.com", "Virgin Media");
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                gbRes, now, intel.classify(gbRes), fpPhone, List.of(prevAt20m), intel, policy, cc -> false).impossibleTravel());
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                gbRes, now, intel.classify(gbRes), fpLaptop, List.of(prevAt20m), intel, policy, cc -> false).impossibleTravel());
+
+        // 6. Unfamiliar intercontinental (AT -> US, ~5650 km >= 1500 km) STILL flags even on same device
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                usRes, now, intel.classify(usRes), fpLaptop, List.of(prevAt20m), intel, policy, cc -> false).impossibleTravel());
+
+        // 7. Historical familiarity (#2a): AT -> TR (~880 km, roaming student with >24h clean TR history)
+        //    - Unfamiliar + diff device => FLAGGED
+        //    - Familiar + diff device (< 3000 km) => SUPPRESSED
+        GeoIpInfo trRes = new GeoIpInfo("88.240.10.5", "TR", "Turkey", 9121L, "ttnet.com.tr", "Turk Telekom");
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                trRes, now, intel.classify(trRes), fpPhone, List.of(prevAt20m), intel, policy, cc -> false).impossibleTravel());
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                trRes, now, intel.classify(trRes), fpPhone, List.of(prevAt20m), intel, policy, "TR"::equals).impossibleTravel());
+
+        // 8. Historical familiarity (#2a + #2b): AT -> US (~5650 km >= 3000 km) when US IS familiar:
+        //    - Same device => SUPPRESSED (user's own device/VPN)
+        //    - Different device => STILL FLAGGED (possible concurrent takeover!)
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                usRes, now, intel.classify(usRes), fpLaptop, List.of(prevAt20m), intel, policy, "US"::equals).impossibleTravel());
+        ImpossibleTravelDetector.DetectionResult familiarDiffDevHit = ImpossibleTravelDetector.evaluate(
+                usRes, now, intel.classify(usRes), fpPhone, List.of(prevAt20m), intel, policy, "US"::equals);
+        assertTrue(familiarDiffDevHit.impossibleTravel());
+        assertTrue(familiarDiffDevHit.familiarCountry());
+        assertFalse(familiarDiffDevHit.sameDevice());
+
+        // 9. Benign exclusions: commercial VPN, Apple Relay, neighbors, trusted ASN (AS1114), ignored target (AT)
+        GeoIpInfo usVpn = new GeoIpInfo("185.65.134.10", "US", "United States", 9009L, "m247.com", "M247");
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                usVpn, now, intel.classify(usVpn), fpPhone, List.of(prevAt20m), intel, policy, cc -> false).impossibleTravel());
+        assertTrue(intel.classify(usVpn).vpn());
+
+        GeoIpInfo usRelay = new GeoIpInfo("104.28.10.22", "US", "United States", 714L, "apple.com", "Apple");
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                usRelay, now, intel.classify(usRelay), fpPhone, List.of(prevAt20m), intel, policy, cc -> false).impossibleTravel());
+
+        GeoIpInfo siRes = new GeoIpInfo("89.212.1.5", "SI", "Slovenia", 34779L, "t-2.net", "T-2");
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                siRes, now, intel.classify(siRes), fpPhone, List.of(prevAt20m), intel, policy, cc -> false).impossibleTravel());
+
+        // Previous login from trusted campus ASN 1114 => excluded anchor => NOT flagged
+        LoginRecordEntity prevCampus = LoginRecordEntity.builder()
+                .id(4L)
+                .userId("user-1")
+                .time(now.minus(5, ChronoUnit.MINUTES))
+                .ipAddress("193.170.1.1")
+                .countryCode("AT")
+                .asn(AsnEntity.builder().asn(1114L).build())
+                .userAgent(uaLaptop)
+                .riskFlags(RiskFlags.NONE)
+                .build();
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                usRes, now, intel.classify(usRes), fpPhone, List.of(prevCampus), intel, policy, cc -> false).impossibleTravel());
+
+        // Foreign Wi-Fi (US) -> Austrian roaming SIM (AT, default ignored target) => suppressed
+        LoginRecordEntity prevUs = LoginRecordEntity.builder()
+                .id(5L)
+                .userId("user-1")
+                .time(now.minus(10, ChronoUnit.MINUTES))
+                .ipAddress("73.15.20.1")
+                .countryCode("US")
+                .userAgent(uaPhone)
+                .riskFlags(RiskFlags.NONE)
+                .build();
+        GeoIpInfo atMobile = new GeoIpInfo("80.109.10.5", "AT", "Austria", 8447L, "a1.net", "A1 Telekom Austria");
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                atMobile, now, intel.classify(atMobile), fpLaptop, List.of(prevUs), intel, policy, cc -> false).impossibleTravel());
+    }
+
+    private static Config.Scope mockScope(Map<String, String> values) {
+        Config.Scope scope = mock(Config.Scope.class);
+        when(scope.get(anyString())).thenAnswer(inv -> values.get(inv.getArgument(0)));
+        when(scope.get(anyString(), any())).thenAnswer(inv -> values.getOrDefault(inv.getArgument(0), inv.getArgument(1)));
+        when(scope.getInt(anyString(), anyInt())).thenAnswer(inv -> {
+            String v = values.get(inv.getArgument(0));
+            return v != null ? Integer.parseInt(v) : inv.getArgument(1);
+        });
+        when(scope.getLong(anyString(), anyLong())).thenAnswer(inv -> {
+            String v = values.get(inv.getArgument(0));
+            return v != null ? Long.parseLong(v) : inv.getArgument(1);
+        });
+        return scope;
+    }
+}

@@ -7,6 +7,7 @@ import org.b2code.geoip.GeoIpInfo;
 import org.b2code.persistence.entity.AsnEntity;
 import org.b2code.persistence.entity.LoginRecordEntity;
 import org.b2code.persistence.entity.UserAgentEntity;
+import org.b2code.risk.RiskFlags;
 import org.hibernate.jpa.AvailableHints;
 import org.keycloak.common.util.Time;
 import org.keycloak.connections.jpa.JpaConnectionProvider;
@@ -24,6 +25,8 @@ import java.util.function.Supplier;
 
 @JBossLog
 public class JpaLoginRecordRepository implements LoginRecordRepository {
+
+    static final int SMALL_FEDERATION_USER_LIMIT = 500;
 
     private final Supplier<EntityManager> entityManagerSupplier;
 
@@ -47,7 +50,8 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
             GeoIpInfo geoIpInfo,
             DeviceRepresentation device,
             String rawUserAgent,
-            boolean emailSent
+            boolean emailSent,
+            int riskFlags
     ) {
         AsnEntity asnEntity = geoIpInfo != null && geoIpInfo.asn() != null
                 ? resolveOrCreateAsn(geoIpInfo.asn(), geoIpInfo.asDomain(), geoIpInfo.asName())
@@ -71,6 +75,7 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
                 .asn(asnEntity)
                 .userAgent(uaEntity)
                 .emailSent(emailSent)
+                .riskFlags(Math.max(0, riskFlags))
                 .build();
 
         em().persist(record);
@@ -151,12 +156,115 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
     }
 
     @Override
+    public boolean hasCleanCountryHistoryBefore(String userId, String countryCode, Instant beforeTime) {
+        if (userId == null || userId.isBlank() || countryCode == null || countryCode.isBlank() || beforeTime == null) {
+            return false;
+        }
+        Boolean result = em().createQuery(
+                        "SELECT CASE WHEN EXISTS ("
+                                + "SELECT 1 FROM LoginRecordEntity r "
+                                + "WHERE r.userId = :userId "
+                                + "AND r.countryCode = :countryCode "
+                                + "AND r.time < :beforeTime "
+                                + "AND r.riskFlags = 0"
+                                + ") THEN true ELSE false END",
+                        Boolean.class)
+                .setParameter("userId", userId.trim())
+                .setParameter("countryCode", countryCode.trim().toUpperCase(Locale.ROOT))
+                .setParameter("beforeTime", beforeTime)
+                .setHint(AvailableHints.HINT_READ_ONLY, true)
+                .getSingleResult();
+        return Boolean.TRUE.equals(result);
+    }
+
+    @Override
+    public List<LoginRecordEntity> findRecentLogins(String userId, Instant since, int maxResults) {
+        if (userId == null || userId.isBlank() || since == null || maxResults <= 0) {
+            return List.of();
+        }
+        return em().createQuery(
+                        "SELECT r FROM LoginRecordEntity r LEFT JOIN FETCH r.asn LEFT JOIN FETCH r.userAgent "
+                                + "WHERE r.userId = :userId AND r.time >= :since "
+                                + "ORDER BY r.time DESC, r.id DESC",
+                        LoginRecordEntity.class)
+                .setParameter("userId", userId.trim())
+                .setParameter("since", since)
+                .setMaxResults(maxResults)
+                .setHint(AvailableHints.HINT_READ_ONLY, true)
+                .getResultList();
+    }
+
+    @Override
+    public UserLoginSummary summarizeUser(String userId) {
+        if (userId == null || userId.isBlank()) {
+            return new UserLoginSummary(0L, 0L, 0L, 0L, 0L, 0L, List.of());
+        }
+        String trimmedUserId = userId.trim();
+        List<Object[]> buckets = em().createQuery(
+                        "SELECT r.riskFlags, r.emailSent, COUNT(r) "
+                                + "FROM LoginRecordEntity r WHERE r.userId = :userId "
+                                + "GROUP BY r.riskFlags, r.emailSent",
+                        Object[].class)
+                .setParameter("userId", trimmedUserId)
+                .setHint(AvailableHints.HINT_READ_ONLY, true)
+                .getResultList();
+
+        long total = 0L;
+        long emailSentCount = 0L;
+        long impossibleTravelCount = 0L;
+        long vpnCount = 0L;
+        long hostingCount = 0L;
+        long relayCount = 0L;
+
+        for (Object[] row : buckets) {
+            int flags = row[0] instanceof Number n ? n.intValue() : 0;
+            boolean emailSent = Boolean.TRUE.equals(row[1]);
+            long count = row[2] instanceof Number n ? n.longValue() : 0L;
+            total += count;
+            if (emailSent) {
+                emailSentCount += count;
+            }
+            if (RiskFlags.hasFlag(flags, RiskFlags.IMPOSSIBLE_TRAVEL)) {
+                impossibleTravelCount += count;
+            }
+            if (RiskFlags.hasFlag(flags, RiskFlags.VPN)) {
+                vpnCount += count;
+            }
+            if (RiskFlags.hasFlag(flags, RiskFlags.HOSTING)) {
+                hostingCount += count;
+            }
+            if (RiskFlags.hasFlag(flags, RiskFlags.RELAY)) {
+                relayCount += count;
+            }
+        }
+
+        List<String> countries = em().createQuery(
+                        "SELECT r.countryCode FROM LoginRecordEntity r "
+                                + "WHERE r.userId = :userId AND r.countryCode IS NOT NULL "
+                                + "GROUP BY r.countryCode ORDER BY COUNT(r) DESC, r.countryCode ASC",
+                        String.class)
+                .setParameter("userId", trimmedUserId)
+                .setHint(AvailableHints.HINT_READ_ONLY, true)
+                .getResultList();
+
+        return new UserLoginSummary(total, emailSentCount, impossibleTravelCount, vpnCount, hostingCount, relayCount, countries);
+    }
+
+    @Override
     public List<LoginRecordEntity> findFiltered(LoginRecordFilter filter, int firstResult, int maxResults) {
+        List<String> smallFederationUserIds = resolveSmallFederationUserIdsIfApplicable(filter);
+        if (smallFederationUserIds != null && smallFederationUserIds.isEmpty()) {
+            return List.of();
+        }
+
         Map<String, Object> params = new HashMap<>();
-        StringBuilder jpql = new StringBuilder(
-                "SELECT r FROM LoginRecordEntity r LEFT JOIN FETCH r.asn a LEFT JOIN FETCH r.userAgent ua WHERE 1=1"
-        );
-        appendFilters(jpql, params, filter);
+        boolean joinRealmUser = needsRealmUserJoin(filter, smallFederationUserIds);
+        StringBuilder jpql = new StringBuilder("SELECT r FROM LoginRecordEntity r");
+        if (joinRealmUser) {
+            jpql.append(" INNER JOIN UserEntity u ON u.id = r.userId");
+        }
+        jpql.append(" LEFT JOIN FETCH r.asn a LEFT JOIN FETCH r.userAgent ua WHERE 1=1");
+        appendFilters(jpql, params, filter, joinRealmUser, smallFederationUserIds);
         jpql.append(" ORDER BY r.time DESC, r.id DESC");
 
         TypedQuery<LoginRecordEntity> query = em().createQuery(jpql.toString(), LoginRecordEntity.class);
@@ -174,11 +282,28 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
 
     @Override
     public long countFiltered(LoginRecordFilter filter) {
+        List<String> smallFederationUserIds = resolveSmallFederationUserIdsIfApplicable(filter);
+        if (smallFederationUserIds != null && smallFederationUserIds.isEmpty()) {
+            return 0L;
+        }
+
         Map<String, Object> params = new HashMap<>();
-        StringBuilder jpql = new StringBuilder(
-                "SELECT COUNT(r) FROM LoginRecordEntity r LEFT JOIN r.asn a LEFT JOIN r.userAgent ua WHERE 1=1"
-        );
-        appendFilters(jpql, params, filter);
+        boolean joinRealmUser = needsRealmUserJoin(filter, smallFederationUserIds);
+        boolean joinAsn = filter != null && (filter.asn() != null || hasText(filter.search()));
+        boolean joinUa = filter != null && hasText(filter.search());
+
+        StringBuilder jpql = new StringBuilder("SELECT COUNT(r) FROM LoginRecordEntity r");
+        if (joinRealmUser) {
+            jpql.append(" INNER JOIN UserEntity u ON u.id = r.userId");
+        }
+        if (joinAsn) {
+            jpql.append(" LEFT JOIN r.asn a");
+        }
+        if (joinUa) {
+            jpql.append(" LEFT JOIN r.userAgent ua");
+        }
+        jpql.append(" WHERE 1=1");
+        appendFilters(jpql, params, filter, joinRealmUser, smallFederationUserIds);
 
         TypedQuery<Long> query = em().createQuery(jpql.toString(), Long.class);
         params.forEach(query::setParameter);
@@ -187,16 +312,82 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
         return count != null ? count : 0L;
     }
 
-    private void appendFilters(StringBuilder jpql, Map<String, Object> params, LoginRecordFilter filter) {
+    /**
+     * Hybrid strategy for fast federation filtering without altering Keycloak's USER_ENTITY indexes:
+     * when no selective index filter is set on geoaware_login, probe USER_ENTITY (LIMIT 501).
+     * Small/rare federations (e.g. Service Accounts, Local) resolve to an exact IN (:userIds) list
+     * that seeks idx_geoaware_login_user_time directly; large federations (&gt;500 users) return null
+     * and use the INNER JOIN UserEntity path driving newest-first from geoaware_login.
+     */
+    private List<String> resolveSmallFederationUserIdsIfApplicable(LoginRecordFilter filter) {
+        if (filter == null || hasText(filter.userId()) || !hasText(filter.realmId()) || !hasText(filter.federationId())) {
+            return null;
+        }
+        if (hasSelectiveLoginIndexFilter(filter)) {
+            return null;
+        }
+        String fed = filter.federationId().trim();
+        boolean localOnly = LoginRecordFilter.LOCAL_FEDERATION.equals(fed);
+        String jpql = localOnly
+                ? "SELECT u.id FROM UserEntity u WHERE u.realmId = :realmId AND u.federationLink IS NULL"
+                : "SELECT u.id FROM UserEntity u WHERE u.realmId = :realmId AND u.federationLink = :federationId";
+        TypedQuery<String> query = em().createQuery(jpql, String.class)
+                .setParameter("realmId", filter.realmId().trim())
+                .setMaxResults(SMALL_FEDERATION_USER_LIMIT + 1)
+                .setHint(AvailableHints.HINT_READ_ONLY, true);
+        if (!localOnly) {
+            query.setParameter("federationId", fed);
+        }
+        List<String> ids = query.getResultList();
+        return ids.size() <= SMALL_FEDERATION_USER_LIMIT ? ids : null;
+    }
+
+    private static boolean hasSelectiveLoginIndexFilter(LoginRecordFilter filter) {
+        return hasText(filter.ipAddress())
+                || hasText(filter.countryCode())
+                || filter.asn() != null
+                || filter.emailSent() != null
+                || (filter.riskFlagMask() != null && filter.riskFlagMask() > 0);
+    }
+
+    private static boolean needsRealmUserJoin(LoginRecordFilter filter, List<String> smallFederationUserIds) {
+        if (filter == null || hasText(filter.userId())) {
+            return false;
+        }
+        if (smallFederationUserIds != null) {
+            return false;
+        }
+        return hasText(filter.realmId());
+    }
+
+    private void appendFilters(
+            StringBuilder jpql,
+            Map<String, Object> params,
+            LoginRecordFilter filter,
+            boolean joinRealmUser,
+            List<String> smallFederationUserIds
+    ) {
         if (filter == null) {
             return;
         }
         if (hasText(filter.userId())) {
             jpql.append(" AND r.userId = :userId");
             params.put("userId", filter.userId().trim());
-        } else if (hasText(filter.realmId())) {
-            jpql.append(" AND r.userId IN (SELECT u.id FROM UserEntity u WHERE u.realmId = :realmId)");
+        } else if (smallFederationUserIds != null) {
+            jpql.append(" AND r.userId IN :federationUserIds");
+            params.put("federationUserIds", smallFederationUserIds);
+        } else if (joinRealmUser) {
+            jpql.append(" AND u.realmId = :realmId");
             params.put("realmId", filter.realmId().trim());
+            if (hasText(filter.federationId())) {
+                String fed = filter.federationId().trim();
+                if (LoginRecordFilter.LOCAL_FEDERATION.equals(fed)) {
+                    jpql.append(" AND u.federationLink IS NULL");
+                } else {
+                    jpql.append(" AND u.federationLink = :federationId");
+                    params.put("federationId", fed);
+                }
+            }
         }
         if (hasText(filter.ipAddress())) {
             jpql.append(" AND r.ipAddress LIKE :ipPrefix");
@@ -205,6 +396,10 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
         if (hasText(filter.countryCode())) {
             jpql.append(" AND r.countryCode = :countryCode");
             params.put("countryCode", filter.countryCode().trim().toUpperCase(Locale.ROOT));
+        }
+        if (hasText(filter.excludeCountryCode())) {
+            jpql.append(" AND r.countryCode IS NOT NULL AND r.countryCode <> :excludeCountryCode");
+            params.put("excludeCountryCode", filter.excludeCountryCode().trim().toUpperCase(Locale.ROOT));
         }
         if (filter.asn() != null) {
             jpql.append(" AND a.asn = :asn");
@@ -230,6 +425,17 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
         if (filter.emailSent() != null) {
             jpql.append(" AND r.emailSent = :emailSent");
             params.put("emailSent", filter.emailSent());
+        }
+        if (filter.riskFlagMask() != null && filter.riskFlagMask() > 0) {
+            if ((filter.riskFlagMask() & RiskFlags.ALL_KNOWN_MASK) == RiskFlags.ALL_KNOWN_MASK) {
+                jpql.append(" AND r.riskFlags > 0");
+            } else {
+                List<Integer> matchingValues = RiskFlags.matchingValuesForAnyBit(filter.riskFlagMask());
+                if (!matchingValues.isEmpty()) {
+                    jpql.append(" AND r.riskFlags IN :riskFlagValues");
+                    params.put("riskFlagValues", matchingValues);
+                }
+            }
         }
     }
 

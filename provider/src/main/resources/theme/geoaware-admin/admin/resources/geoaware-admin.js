@@ -1,12 +1,14 @@
 /**
- * GeoAware Admin Console User Tab extension.
+ * GeoAware Admin Console UI extension.
  *
- * Exposes the reusable <geoaware-user-logins> Custom Element (compatible with
- * Keycloak 27's UiScriptProvider context model) and mounts it inside the
- * Declarative UI User tab (/:realm/users/:id/geoaware) on Keycloak 26.8.x.
+ * Exposes two reusable Custom Elements (compatible with Keycloak 27's UiScriptProvider
+ * context model) and mounts them via Keycloak 26.8.x Declarative UI SPI:
+ *   - <geoaware-user-logins>  on /:realm/users/:id/geoaware
+ *   - <geoaware-realm-logins> on /:realm/page-section/geoaware
  */
 
-const TAB_ROUTE_REGEX = /^#?\/([^/]+)\/users\/([^/]+)\/geoaware(?:\/|\?|$)/;
+const USER_TAB_ROUTE_REGEX = /^#?\/([^/]+)\/users\/([^/]+)\/geoaware(?:\/|\?|$)/;
+const REALM_PAGE_ROUTE_REGEX = /^#?\/([^/]+)\/page-section\/geoaware(?:\/|\?|$)/;
 const STYLE_ID = "geoaware-admin-styles";
 
 // --- Admin environment & in-memory Bearer token observer ---
@@ -80,9 +82,121 @@ function installFetchTokenObserver() {
   };
 }
 
-function defaultGetAccessToken(timeoutMs = 5000) {
-  if (latestAccessToken) {
-    return Promise.resolve(latestAccessToken);
+let cachedKeycloakAuth = null;
+
+function extractFiberFromDom(el) {
+  if (!el) return null;
+  for (const key of Object.keys(el)) {
+    if (key.startsWith("__reactFiber$") || key.startsWith("__reactInternalInstance$")) {
+      return el[key];
+    }
+    if (key.startsWith("__reactContainer$")) {
+      const container = el[key];
+      return container?.current || container;
+    }
+  }
+  return null;
+}
+
+function extractAuthFromFiber(fiber) {
+  const val = fiber?.memoizedProps?.value;
+  if (!val || typeof val !== "object") return null;
+  const kc = val.keycloak && typeof val.keycloak.updateToken === "function" ? val.keycloak : null;
+  const ac = val.adminClient && typeof val.adminClient.getAccessToken === "function" ? val.adminClient : null;
+  if (kc || ac) {
+    return { keycloak: kc, adminClient: ac };
+  }
+  return null;
+}
+
+function findKeycloakAuthContext() {
+  if (cachedKeycloakAuth) {
+    return cachedKeycloakAuth;
+  }
+  try {
+    // Fast path: walk up the return chain from <main> to AdminClientProvider
+    const mainEl = document.querySelector("main") || document.getElementById("main-page");
+    let fiber = extractFiberFromDom(mainEl);
+    for (let steps = 0; fiber && steps < 100; steps++) {
+      const found = extractAuthFromFiber(fiber);
+      if (found) {
+        cachedKeycloakAuth = found;
+        return found;
+      }
+      fiber = fiber.return;
+    }
+
+    // Fallback: shallow BFS from #app React root container
+    const rootFiber = extractFiberFromDom(document.getElementById("app"));
+    if (rootFiber) {
+      const queue = [rootFiber];
+      for (let visited = 0; queue.length > 0 && visited < 300; visited++) {
+        const node = queue.shift();
+        const found = extractAuthFromFiber(node);
+        if (found) {
+          cachedKeycloakAuth = found;
+          return found;
+        }
+        if (node.child) queue.push(node.child);
+        if (node.sibling) queue.push(node.sibling);
+      }
+    }
+  } catch {
+    // Ignore fiber traversal errors and fall back to fetch observer
+  }
+  return null;
+}
+
+function isJwtExpired(token, minValiditySeconds = 5) {
+  if (!token || typeof token !== "string") return true;
+  const parts = token.split(".");
+  if (parts.length < 2) return false;
+  try {
+    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const payload = JSON.parse(atob(padded));
+    if (typeof payload.exp !== "number") return false;
+    return payload.exp - Math.floor(Date.now() / 1000) <= minValiditySeconds;
+  } catch {
+    return false;
+  }
+}
+
+async function defaultGetAccessToken(forceRefresh = false, timeoutMs = 5000) {
+  const authCtx = findKeycloakAuthContext();
+  if (authCtx) {
+    try {
+      if (forceRefresh && authCtx.keycloak) {
+        await authCtx.keycloak.updateToken(-1);
+        if (authCtx.keycloak.token) {
+          notifyTokenCaptured(authCtx.keycloak.token);
+          return authCtx.keycloak.token;
+        }
+      }
+      if (authCtx.adminClient) {
+        const token = await authCtx.adminClient.getAccessToken();
+        if (token) {
+          notifyTokenCaptured(token);
+          return token;
+        }
+      }
+      if (authCtx.keycloak) {
+        await authCtx.keycloak.updateToken(5);
+        if (authCtx.keycloak.token) {
+          notifyTokenCaptured(authCtx.keycloak.token);
+          return authCtx.keycloak.token;
+        }
+      }
+    } catch {
+      // Fall through to cached/observed token check
+    }
+  }
+
+  if (forceRefresh) {
+    latestAccessToken = null;
+  }
+  if (latestAccessToken && !isJwtExpired(latestAccessToken, 5)) {
+    return latestAccessToken;
   }
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
@@ -106,13 +220,95 @@ function ensureStyles() {
   style.id = STYLE_ID;
   style.textContent = `
     .ga-root { position: relative; }
+    .ga-realm-host > :not(geoaware-realm-logins):not(:has([data-testid="view-header"])) {
+      display: none !important;
+    }
+    .ga-summary-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem 1rem;
+      padding: 0.65rem 1rem;
+      background: var(--pf-v5-global--BackgroundColor--200, #f5f5f5);
+      border-bottom: 1px solid var(--pf-v5-global--BorderColor--100, #d2d2d2);
+      font-size: 0.875rem;
+    }
+    .ga-summary-stat {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+    }
+    .ga-summary-countries {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.25rem;
+    }
+    .ga-country-pill {
+      display: inline-block;
+      padding: 0.05rem 0.4rem;
+      border-radius: 3px;
+      border: 1px solid var(--pf-v5-global--BorderColor--100, #d2d2d2);
+      background: var(--pf-v5-global--BackgroundColor--100, #fff);
+      color: inherit;
+      font-size: 0.78rem;
+      font-family: var(--pf-v5-global--FontFamily--monospace, monospace);
+      cursor: pointer;
+    }
+    .ga-country-pill:hover {
+      border-color: var(--pf-v5-global--primary-color--100, #06c);
+      color: var(--pf-v5-global--primary-color--100, #06c);
+    }
+    .ga-quick-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.5rem 1rem;
+      border-bottom: 1px solid var(--pf-v5-global--BorderColor--100, #d2d2d2);
+      font-size: 0.82rem;
+    }
+    .ga-quick-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      border: 1px solid var(--pf-v5-global--BorderColor--100, #b8bbbe);
+      background: var(--pf-v5-global--BackgroundColor--100, #fff);
+      color: inherit;
+      cursor: pointer;
+      font-size: 0.8rem;
+      line-height: 1.3;
+    }
+    .ga-quick-pill:hover {
+      border-color: var(--pf-v5-global--primary-color--100, #06c);
+    }
+    .ga-quick-pill.ga-active {
+      background: var(--pf-v5-global--primary-color--100, #06c);
+      border-color: var(--pf-v5-global--primary-color--100, #06c);
+      color: #fff;
+      font-weight: 600;
+    }
+    .ga-quick-pill.ga-active-danger {
+      background: var(--pf-v5-global--danger-color--100, #c9190b);
+      border-color: var(--pf-v5-global--danger-color--100, #c9190b);
+      color: #fff;
+      font-weight: 600;
+    }
+    .ga-quick-pill.ga-active-warning {
+      background: var(--pf-v5-global--warning-color--100, #f0ab00);
+      border-color: var(--pf-v5-global--warning-color--100, #f0ab00);
+      color: #151515;
+      font-weight: 600;
+    }
     .ga-dropdown-wrap { position: relative; display: inline-block; }
     .ga-dropdown-panel {
       position: absolute;
       top: calc(100% + 4px);
       left: 0;
       z-index: 300;
-      width: min(520px, 90vw);
+      width: min(540px, 92vw);
       padding: var(--pf-v5-global--spacer--md, 1rem);
       background: var(--pf-v5-global--BackgroundColor--100, #fff);
       border: 1px solid var(--pf-v5-global--BorderColor--100, #d2d2d2);
@@ -154,7 +350,7 @@ function ensureStyles() {
     }
     .ga-form-grid {
       display: grid;
-      grid-template-columns: 120px 1fr;
+      grid-template-columns: 135px 1fr;
       gap: 0.5rem 0.75rem;
       align-items: center;
     }
@@ -171,9 +367,78 @@ function ensureStyles() {
       padding: 0.25rem 0.5rem;
       font-size: 0.85rem;
     }
+    .ga-pivot-btn {
+      background: none;
+      border: none;
+      padding: 0;
+      margin: 0;
+      font: inherit;
+      color: inherit;
+      cursor: pointer;
+      text-align: left;
+      text-decoration: underline dotted transparent;
+      text-underline-offset: 2px;
+    }
+    .ga-pivot-btn:hover {
+      color: var(--pf-v5-global--primary-color--100, #06c);
+      text-decoration-color: currentColor;
+    }
+    .ga-user-cell {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+    }
+    .ga-user-link {
+      color: var(--pf-v5-global--primary-color--100, #06c);
+      text-decoration: none;
+      font-weight: 500;
+    }
+    .ga-user-link:hover {
+      text-decoration: underline;
+    }
+    .ga-mini-filter-btn {
+      background: none;
+      border: 1px solid transparent;
+      border-radius: 3px;
+      cursor: pointer;
+      color: var(--pf-v5-global--Color--200, #6a6e73);
+      padding: 0 0.25rem;
+      font-size: 0.8rem;
+      line-height: 1.2;
+    }
+    .ga-mini-filter-btn:hover {
+      border-color: var(--pf-v5-global--BorderColor--100, #d2d2d2);
+      color: var(--pf-v5-global--primary-color--100, #06c);
+    }
+    .ga-ext-link {
+      margin-left: 0.5rem;
+      font-size: 0.82rem;
+      color: var(--pf-v5-global--primary-color--100, #06c);
+      text-decoration: none;
+    }
+    .ga-ext-link:hover {
+      text-decoration: underline;
+    }
     .ga-details-box {
       padding: 0.75rem 1.5rem;
       background: var(--pf-v5-global--BackgroundColor--200, #f5f5f5);
+    }
+    .ga-details-grid {
+      display: grid;
+      grid-template-columns: 160px minmax(0, 1fr);
+      gap: 0.35rem 1.25rem;
+      margin: 0;
+      font-size: 0.875rem;
+      align-items: baseline;
+    }
+    .ga-details-grid dt {
+      font-weight: 600;
+      color: var(--pf-v5-global--Color--200, #8a8d90);
+    }
+    .ga-details-grid dd {
+      margin: 0;
+      min-width: 0;
+      word-break: break-word;
     }
     .ga-pagination {
       display: flex;
@@ -208,13 +473,20 @@ function ensureStyles() {
       justify-content: center;
       padding: 2rem;
     }
+    .ga-badges {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.3rem;
+      margin-left: 0.35rem;
+    }
     .ga-badge {
       display: inline-block;
-      margin-left: 0.4rem;
-      padding: 0.05rem 0.4rem;
+      padding: 0.05rem 0.45rem;
       border-radius: 999px;
-      font-size: 0.75rem;
+      font-size: 0.73rem;
       font-weight: 600;
+      line-height: 1.4;
       background: #faeae8;
       color: #a30000;
     }
@@ -222,13 +494,17 @@ function ensureStyles() {
       background: #470000;
       color: #ff9999;
     }
+    .ga-badge-danger {
+      background: #faeae8;
+      color: #a30000;
+      border: 1px solid var(--pf-v5-global--danger-color--100, #c9190b);
+    }
+    .pf-v5-theme-dark .ga-badge-danger {
+      background: #470000;
+      color: #ff9999;
+      border-color: var(--pf-v5-global--danger-color--100, #c9190b);
+    }
     .ga-badge-warning {
-      display: inline-block;
-      margin-left: 0.4rem;
-      padding: 0.05rem 0.45rem;
-      border-radius: 999px;
-      font-size: 0.75rem;
-      font-weight: 600;
       background: #fdf7e7;
       color: #795600;
       border: 1px solid var(--pf-v5-global--warning-color--100, #f0ab00);
@@ -237,6 +513,36 @@ function ensureStyles() {
       background: #463200;
       color: #f4c145;
       border-color: var(--pf-v5-global--warning-color--100, #f0ab00);
+    }
+    .ga-badge-vpn {
+      background: #f2edf8;
+      color: #40199a;
+      border: 1px solid #8476d1;
+    }
+    .pf-v5-theme-dark .ga-badge-vpn {
+      background: #2b1854;
+      color: #cbc1ff;
+      border-color: #8476d1;
+    }
+    .ga-badge-hosting {
+      background: #eceeef;
+      color: #3c3f42;
+      border: 1px solid #8a8d90;
+    }
+    .pf-v5-theme-dark .ga-badge-hosting {
+      background: #36393d;
+      color: #d2d2d2;
+      border-color: #8a8d90;
+    }
+    .ga-badge-relay {
+      background: #e7f1fa;
+      color: #004080;
+      border: 1px solid #2b9af3;
+    }
+    .pf-v5-theme-dark .ga-badge-relay {
+      background: #002952;
+      color: #73bcf7;
+      border-color: #2b9af3;
     }
     .ga-row-email-sent,
     .ga-row-email-sent > td {
@@ -249,8 +555,22 @@ function ensureStyles() {
     .ga-row-email-sent > td:first-child {
       box-shadow: inset 4px 0 0 var(--pf-v5-global--warning-color--100, #f0ab00);
     }
+    .ga-row-impossible-travel,
+    .ga-row-impossible-travel > td {
+      background-color: #faeae8 !important;
+    }
+    .pf-v5-theme-dark .ga-row-impossible-travel,
+    .pf-v5-theme-dark .ga-row-impossible-travel > td {
+      background-color: rgba(201, 25, 11, 0.2) !important;
+    }
+    .ga-row-impossible-travel > td:first-child {
+      box-shadow: inset 4px 0 0 var(--pf-v5-global--danger-color--100, #c9190b);
+    }
     .ga-details-email-sent {
       border-left: 4px solid var(--pf-v5-global--warning-color--100, #f0ab00);
+    }
+    .ga-details-impossible-travel {
+      border-left: 4px solid var(--pf-v5-global--danger-color--100, #c9190b);
     }
     .ga-kc-events {
       margin-top: 1rem;
@@ -261,6 +581,7 @@ function ensureStyles() {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
       gap: 0.5rem;
       margin-bottom: 0.5rem;
       font-weight: 600;
@@ -326,13 +647,25 @@ function h(tag, attrs = {}, ...children) {
 }
 
 const FILTER_LABELS = {
+  username: "User",
+  federationId: "Federation",
   ipAddress: "IP address",
   countryCode: "Country",
+  excludeCountryCode: "Exclude country",
   asn: "ASN",
   dateFrom: "Date (from)",
   dateTo: "Date (to)",
   search: "Search",
   emailSent: "Notification",
+  riskFlag: "Risk flag",
+};
+
+const RISK_FLAG_LABELS = {
+  ANY: "Any risk flag",
+  IMPOSSIBLE_TRAVEL: "Impossible travel",
+  VPN: "VPN",
+  HOSTING: "Hosting / VPS",
+  RELAY: "Privacy relay",
 };
 
 const KC_EVENT_MATCH_WINDOW_MS = 3000;
@@ -369,6 +702,44 @@ function extractDownloadFilename(response, fallback) {
   return match && match[1] ? match[1] : fallback;
 }
 
+function isPrivateIpAddress(ip) {
+  if (!ip || typeof ip !== "string") return false;
+  const s = ip.trim().toLowerCase();
+  if (s.startsWith("10.") || s.startsWith("192.168.") || s.startsWith("127.")) return true;
+  if (s.startsWith("172.")) {
+    const second = Number(s.split(".")[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return s === "::1" || s.startsWith("fc") || s.startsWith("fd") || s.startsWith("fe80:");
+}
+
+function formatRiskBadge(flagName) {
+  switch (flagName) {
+    case "IMPOSSIBLE_TRAVEL":
+      return h("span", {
+        className: "ga-badge ga-badge-danger",
+        title: "Rapid non-neighboring country jump detected",
+      }, "Impossible travel");
+    case "VPN":
+      return h("span", {
+        className: "ga-badge ga-badge-vpn",
+        title: "Detected commercial VPN endpoint",
+      }, "VPN");
+    case "HOSTING":
+      return h("span", {
+        className: "ga-badge ga-badge-hosting",
+        title: "Detected hosting / VPS / datacenter ASN",
+      }, "Hosting");
+    case "RELAY":
+      return h("span", {
+        className: "ga-badge ga-badge-relay",
+        title: "Privacy relay (Apple iCloud Private Relay / Cloudflare WARP)",
+      }, "Relay");
+    default:
+      return null;
+  }
+}
+
 const DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
   year: "numeric",
   month: "short",
@@ -378,11 +749,12 @@ const DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
   second: "2-digit",
 });
 
-// --- Reusable Custom Element <geoaware-user-logins> ---
+// --- Shared base Custom Element for User Tab & Realm Page ---
 
-class GeoAwareUserLoginsElement extends HTMLElement {
-  constructor() {
+class GeoAwareLoginsBaseElement extends HTMLElement {
+  constructor(mode) {
     super();
+    this._mode = mode; // "user" | "realm"
     this._realm = "";
     this._userId = "";
     this._adminBaseUrl = ADMIN_BASE_URL;
@@ -390,6 +762,7 @@ class GeoAwareUserLoginsElement extends HTMLElement {
 
     this._items = [];
     this._total = 0;
+    this._hasMore = false;
     this._first = 0;
     this._max = readStoredPageSize();
     this._loading = false;
@@ -398,17 +771,13 @@ class GeoAwareUserLoginsElement extends HTMLElement {
     this._dropdownOpen = false;
     this._expandedIds = new Set();
     this._eventsCache = new Map();
-    this._filters = {
-      ipAddress: "",
-      countryCode: "",
-      asn: "",
-      dateFrom: "",
-      dateTo: "",
-      search: "",
-      emailSent: "",
-    };
+    this._summary = null;
+    this._federations = [];
+    this._filters = this._emptyFilters();
     this._draftFilters = { ...this._filters };
     this._requestSeq = 0;
+    this._summarySeq = 0;
+    this._federationsSeq = 0;
 
     this._onDocumentClick = (e) => {
       if (this._dropdownOpen && !this.querySelector(".ga-dropdown-wrap")?.contains(e.target)) {
@@ -424,7 +793,7 @@ class GeoAwareUserLoginsElement extends HTMLElement {
           this._max = nextMax;
           this._first = 0;
           this._expandedIds.clear();
-          if (this.isConnected && this._realm && this._userId) {
+          if (this.isConnected && this._isReady()) {
             this._fetchLogins();
           }
         }
@@ -432,9 +801,26 @@ class GeoAwareUserLoginsElement extends HTMLElement {
     };
   }
 
-  /**
-   * Accepts a Keycloak 27 UiScriptProvider-compatible context object.
-   */
+  _emptyFilters() {
+    return {
+      username: "",
+      federationId: "",
+      ipAddress: "",
+      countryCode: "",
+      excludeCountryCode: "",
+      asn: "",
+      dateFrom: "",
+      dateTo: "",
+      search: "",
+      emailSent: "",
+      riskFlag: "",
+    };
+  }
+
+  _isReady() {
+    return this._mode === "realm" ? Boolean(this._realm) : Boolean(this._realm && this._userId);
+  }
+
   set context(ctx) {
     if (!ctx) return;
     this.configure({
@@ -446,16 +832,25 @@ class GeoAwareUserLoginsElement extends HTMLElement {
   }
 
   configure({ realm, userId, adminBaseUrl, getAccessToken }) {
-    const changed = realm !== this._realm || userId !== this._userId;
-    this._realm = realm || "";
-    this._userId = userId || "";
+    const nextRealm = realm || "";
+    const nextUserId = this._mode === "user" ? (userId || "") : "";
+    const changed = nextRealm !== this._realm || nextUserId !== this._userId;
+    this._realm = nextRealm;
+    this._userId = nextUserId;
     if (adminBaseUrl) this._adminBaseUrl = adminBaseUrl.replace(/\/+$/, "");
     if (getAccessToken) this._getAccessToken = getAccessToken;
-    if (changed && this.isConnected) {
+    if (changed && this.isConnected && this._isReady()) {
       this._first = 0;
       this._expandedIds.clear();
       this._eventsCache.clear();
+      this._summary = null;
+      this._federations = [];
       this._fetchLogins();
+      if (this._mode === "user") {
+        this._fetchSummary();
+      } else if (this._mode === "realm") {
+        this._fetchFederations();
+      }
     }
   }
 
@@ -465,16 +860,93 @@ class GeoAwareUserLoginsElement extends HTMLElement {
     document.addEventListener("click", this._onDocumentClick);
     window.addEventListener("storage", this._onStorage);
     if (!this._realm) this._realm = this.getAttribute("realm") || "";
-    if (!this._userId) this._userId = this.getAttribute("user-id") || "";
+    if (this._mode === "user" && !this._userId) this._userId = this.getAttribute("user-id") || "";
     this._render();
-    if (this._realm && this._userId) {
+    if (this._isReady()) {
       this._fetchLogins();
+      if (this._mode === "user") {
+        this._fetchSummary();
+      } else if (this._mode === "realm") {
+        this._fetchFederations();
+      }
     }
   }
 
   disconnectedCallback() {
     document.removeEventListener("click", this._onDocumentClick);
     window.removeEventListener("storage", this._onStorage);
+  }
+
+  _buildBaseEndpoint() {
+    const realmEnc = encodeURIComponent(this._realm);
+    if (this._mode === "realm") {
+      return `${this._adminBaseUrl}/admin/realms/${realmEnc}/geoaware/logins`;
+    }
+    return `${this._adminBaseUrl}/admin/realms/${realmEnc}/geoaware/users/${encodeURIComponent(this._userId)}/logins`;
+  }
+
+  _appendFilterParams(params) {
+    for (const [key, value] of Object.entries(this._filters)) {
+      if (this._mode === "user" && (key === "username" || key === "federationId")) continue;
+      if (value && value.trim()) {
+        params.set(key, value.trim());
+      }
+    }
+  }
+
+  async _authFetch(url, accept = "application/json") {
+    let token = await this._getAccessToken(false);
+    if (!token) {
+      throw new Error("Admin access token is not yet available. Click Refresh to retry.");
+    }
+    let response = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}`, Accept: accept },
+    });
+    if (response.status === 401) {
+      const refreshed = await this._getAccessToken(true);
+      if (refreshed && refreshed !== token) {
+        response = await fetch(url, {
+          headers: { Authorization: `Bearer ${refreshed}`, Accept: accept },
+        });
+      }
+    }
+    return response;
+  }
+
+  async _fetchFederations() {
+    if (this._mode !== "realm" || !this._realm) return;
+    const seq = ++this._federationsSeq;
+    try {
+      const url = `${this._adminBaseUrl}/admin/realms/${encodeURIComponent(this._realm)}/geoaware/federations`;
+      const response = await this._authFetch(url, "application/json");
+      if (seq !== this._federationsSeq || !response.ok) return;
+      const list = await response.json();
+      this._federations = Array.isArray(list) ? list : [];
+      this._render();
+    } catch {
+      // Federation list is best-effort
+    }
+  }
+
+  _resolveFederationLabel(federationId) {
+    if (!federationId) return "";
+    const match = this._federations.find((f) => f && f.id === federationId);
+    if (match && match.name) return match.name;
+    return federationId === "__LOCAL__" ? "Local (non-federated)" : federationId;
+  }
+
+  async _fetchSummary() {
+    if (this._mode !== "user" || !this._realm || !this._userId) return;
+    const seq = ++this._summarySeq;
+    try {
+      const url = `${this._adminBaseUrl}/admin/realms/${encodeURIComponent(this._realm)}/geoaware/users/${encodeURIComponent(this._userId)}/summary`;
+      const response = await this._authFetch(url, "application/json");
+      if (seq !== this._summarySeq || !response.ok) return;
+      this._summary = await response.json();
+      this._render();
+    } catch {
+      // Summary bar is best-effort
+    }
   }
 
   async _fetchLogins() {
@@ -484,27 +956,13 @@ class GeoAwareUserLoginsElement extends HTMLElement {
     this._render();
 
     try {
-      const token = await this._getAccessToken();
-      if (!token) {
-        throw new Error("Admin access token is not yet available. Click Refresh to retry.");
-      }
-
       const params = new URLSearchParams();
       params.set("first", String(this._first));
       params.set("max", String(this._max));
-      for (const [key, value] of Object.entries(this._filters)) {
-        if (value && value.trim()) {
-          params.set(key, value.trim());
-        }
-      }
+      this._appendFilterParams(params);
 
-      const url = `${this._adminBaseUrl}/admin/realms/${encodeURIComponent(this._realm)}/geoaware/users/${encodeURIComponent(this._userId)}/logins?${params.toString()}`;
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/json",
-        },
-      });
+      const url = `${this._buildBaseEndpoint()}?${params.toString()}`;
+      const response = await this._authFetch(url, "application/json");
 
       if (seq !== this._requestSeq) return;
 
@@ -522,12 +980,16 @@ class GeoAwareUserLoginsElement extends HTMLElement {
 
       const data = await response.json();
       this._items = Array.isArray(data.items) ? data.items : [];
-      this._total = typeof data.total === "number" ? data.total : this._items.length;
+      this._total = typeof data.total === "number" ? data.total : null;
+      this._hasMore = typeof data.hasMore === "boolean"
+        ? data.hasMore
+        : (typeof this._total === "number" ? this._first + this._items.length < this._total : false);
     } catch (err) {
       if (seq !== this._requestSeq) return;
       this._error = err?.message || "Failed to load GeoAware login records.";
       this._items = [];
       this._total = 0;
+      this._hasMore = false;
     } finally {
       if (seq === this._requestSeq) {
         this._loading = false;
@@ -537,32 +999,18 @@ class GeoAwareUserLoginsElement extends HTMLElement {
   }
 
   async _exportCsv() {
-    if (this._exporting || !this._realm || !this._userId) return;
+    if (this._exporting || !this._isReady()) return;
     this._exporting = true;
     this._error = null;
     this._render();
 
     try {
-      const token = await this._getAccessToken();
-      if (!token) {
-        throw new Error("Admin access token is not yet available. Click Refresh to retry.");
-      }
-
       const params = new URLSearchParams();
-      for (const [key, value] of Object.entries(this._filters)) {
-        if (value && value.trim()) {
-          params.set(key, value.trim());
-        }
-      }
+      this._appendFilterParams(params);
 
       const query = params.toString();
-      const url = `${this._adminBaseUrl}/admin/realms/${encodeURIComponent(this._realm)}/geoaware/users/${encodeURIComponent(this._userId)}/logins/export${query ? `?${query}` : ""}`;
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "text/csv",
-        },
-      });
+      const url = `${this._buildBaseEndpoint()}/export${query ? `?${query}` : ""}`;
+      const response = await this._authFetch(url, "text/csv");
 
       if (!response.ok) {
         let message = `Export failed (${response.status})`;
@@ -577,7 +1025,10 @@ class GeoAwareUserLoginsElement extends HTMLElement {
       }
 
       const blob = await response.blob();
-      const filename = extractDownloadFilename(response, `geoaware-logins-${this._userId}.csv`);
+      const fallback = this._mode === "realm"
+        ? `geoaware-realm-${this._realm}.csv`
+        : `geoaware-logins-${this._userId}.csv`;
+      const filename = extractDownloadFilename(response, fallback);
       const objectUrl = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = objectUrl;
@@ -604,7 +1055,7 @@ class GeoAwareUserLoginsElement extends HTMLElement {
   }
 
   _resetFilters() {
-    const empty = { ipAddress: "", countryCode: "", asn: "", dateFrom: "", dateTo: "", search: "", emailSent: "" };
+    const empty = this._emptyFilters();
     this._filters = { ...empty };
     this._draftFilters = { ...empty };
     this._first = 0;
@@ -617,6 +1068,37 @@ class GeoAwareUserLoginsElement extends HTMLElement {
     this._filters[key] = "";
     this._draftFilters[key] = "";
     this._first = 0;
+    this._expandedIds.clear();
+    this._fetchLogins();
+  }
+
+  _setQuickFilter(key, value) {
+    const next = this._filters[key] === value ? "" : value;
+    this._filters[key] = next;
+    this._draftFilters[key] = next;
+    if (key === "countryCode" && next) {
+      this._filters.excludeCountryCode = "";
+      this._draftFilters.excludeCountryCode = "";
+    }
+    if (key === "excludeCountryCode" && next) {
+      this._filters.countryCode = "";
+      this._draftFilters.countryCode = "";
+    }
+    this._first = 0;
+    this._expandedIds.clear();
+    this._fetchLogins();
+  }
+
+  _pivotFilter(key, value) {
+    if (!value) return;
+    this._filters[key] = String(value);
+    this._draftFilters[key] = String(value);
+    if (key === "countryCode") {
+      this._filters.excludeCountryCode = "";
+      this._draftFilters.excludeCountryCode = "";
+    }
+    this._first = 0;
+    this._expandedIds.clear();
     this._fetchLogins();
   }
 
@@ -649,18 +1131,16 @@ class GeoAwareUserLoginsElement extends HTMLElement {
 
   async _fetchMatchingKeycloakEvents(item) {
     if (!item || item.id == null) return;
+    const targetUserId = this._mode === "user" ? this._userId : item.userId;
+    if (!targetUserId) return;
+
     const cacheKey = item.id;
     this._eventsCache.set(cacheKey, { status: "loading", events: [], error: null });
 
     try {
-      const token = await this._getAccessToken();
-      if (!token) {
-        throw new Error("Admin access token is not available.");
-      }
-
       const params = new URLSearchParams();
       params.set("type", "LOGIN");
-      params.set("user", this._userId);
+      params.set("user", targetUserId);
       params.set("max", "10");
       params.set("direction", "desc");
       if (item.ipAddress) {
@@ -672,12 +1152,7 @@ class GeoAwareUserLoginsElement extends HTMLElement {
       }
 
       const url = `${this._adminBaseUrl}/admin/realms/${encodeURIComponent(this._realm)}/events?${params.toString()}`;
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/json",
-        },
-      });
+      const response = await this._authFetch(url, "application/json");
 
       if (response.status === 403) {
         throw new Error("Missing 'view-events' permission to query Keycloak events.");
@@ -706,21 +1181,39 @@ class GeoAwareUserLoginsElement extends HTMLElement {
     }
   }
 
-  _buildUserEventsHref() {
-    const path = `/${encodeURIComponent(this._realm)}/users/${encodeURIComponent(this._userId)}/events`;
+  _buildHashHref(path) {
     return (window.location.hash || "").startsWith("#/") ? `#${path}` : path;
   }
 
+  _buildUserEventsHref(userId) {
+    return this._buildHashHref(`/${encodeURIComponent(this._realm)}/users/${encodeURIComponent(userId)}/events`);
+  }
+
+  _buildUserGeoAwareHref(userId) {
+    return this._buildHashHref(`/${encodeURIComponent(this._realm)}/users/${encodeURIComponent(userId)}/geoaware`);
+  }
+
   _renderKeycloakEventsSection(item) {
+    const targetUserId = this._mode === "user" ? this._userId : item.userId;
     const entry = this._eventsCache.get(item.id);
-    const eventsLink = h("a", {
-      href: this._buildUserEventsHref(),
-      className: "pf-v5-c-button pf-m-link pf-m-inline",
-    }, "Open user Events ↗");
+    const links = h("span", { style: "display: inline-flex; gap: 0.75rem; align-items: center;" },
+      this._mode === "realm" && targetUserId
+        ? h("a", {
+            href: this._buildUserGeoAwareHref(targetUserId),
+            className: "pf-v5-c-button pf-m-link pf-m-inline",
+          }, "Open user GeoAware ↗")
+        : null,
+      targetUserId
+        ? h("a", {
+            href: this._buildUserEventsHref(targetUserId),
+            className: "pf-v5-c-button pf-m-link pf-m-inline",
+          }, "Open user Events ↗")
+        : null
+    );
 
     const header = h("div", { className: "ga-kc-events-header" },
       h("span", {}, "Matching Keycloak LOGIN event(s)"),
-      eventsLink
+      links
     );
 
     if (!entry || entry.status === "loading") {
@@ -760,7 +1253,7 @@ class GeoAwareUserLoginsElement extends HTMLElement {
                 h("dt", { className: "ga-mono" }, k),
                 h("dd", { className: "ga-mono" },
                   k === "geoaware_email_sent" && String(v) === "true"
-                    ? h("span", { className: "ga-badge-warning", style: "margin-left: 0;" }, "true")
+                    ? h("span", { className: "ga-badge ga-badge-warning" }, "true")
                     : String(v)
                 ),
               ])
@@ -773,19 +1266,140 @@ class GeoAwareUserLoginsElement extends HTMLElement {
   }
 
   _activeFilterEntries() {
-    return Object.entries(this._filters).filter(([, v]) => v && v.trim());
+    return Object.entries(this._filters).filter(([k, v]) => {
+      if (this._mode === "user" && (k === "username" || k === "federationId")) return false;
+      return Boolean(v && v.trim());
+    });
+  }
+
+  _renderSummaryBar() {
+    if (this._mode !== "user" || !this._summary) return null;
+    const s = this._summary;
+    const countries = Array.isArray(s.countries) ? s.countries : [];
+
+    return h("div", { className: "ga-summary-bar" },
+      h("span", { className: "ga-summary-stat" }, h("strong", {}, String(s.totalLogins)), " logins"),
+      countries.length > 0
+        ? h("span", { className: "ga-summary-countries" },
+            h("span", { className: "ga-muted" }, `Countries (${countries.length}):`),
+            ...countries.slice(0, 10).map((cc) =>
+              h("button", {
+                type: "button",
+                className: "ga-country-pill",
+                title: `Filter by country ${cc}`,
+                onClick: () => this._setQuickFilter("countryCode", cc),
+              }, cc)
+            ),
+            countries.length > 10 ? h("span", { className: "ga-muted" }, `+${countries.length - 10}`) : null
+          )
+        : null,
+      s.emailSentCount > 0
+        ? h("button", {
+            type: "button",
+            className: "ga-badge ga-badge-warning",
+            style: "cursor: pointer;",
+            title: "Filter logins where notification email was sent",
+            onClick: () => this._setQuickFilter("emailSent", "true"),
+          }, `${s.emailSentCount} alert email${s.emailSentCount === 1 ? "" : "s"}`)
+        : null,
+      s.impossibleTravelCount > 0
+        ? h("button", {
+            type: "button",
+            className: "ga-badge ga-badge-danger",
+            style: "cursor: pointer;",
+            title: "Filter impossible travel logins",
+            onClick: () => this._setQuickFilter("riskFlag", "IMPOSSIBLE_TRAVEL"),
+          }, `${s.impossibleTravelCount} impossible travel`)
+        : null,
+      s.vpnCount > 0
+        ? h("button", {
+            type: "button",
+            className: "ga-badge ga-badge-vpn",
+            style: "cursor: pointer;",
+            title: "Filter VPN logins",
+            onClick: () => this._setQuickFilter("riskFlag", "VPN"),
+          }, `${s.vpnCount} VPN`)
+        : null,
+      s.hostingCount > 0
+        ? h("button", {
+            type: "button",
+            className: "ga-badge ga-badge-hosting",
+            style: "cursor: pointer;",
+            title: "Filter hosting/VPS logins",
+            onClick: () => this._setQuickFilter("riskFlag", "HOSTING"),
+          }, `${s.hostingCount} Hosting`)
+        : null,
+      s.relayCount > 0
+        ? h("button", {
+            type: "button",
+            className: "ga-badge ga-badge-relay",
+            style: "cursor: pointer;",
+            title: "Filter privacy relay logins",
+            onClick: () => this._setQuickFilter("riskFlag", "RELAY"),
+          }, `${s.relayCount} Relay`)
+        : null
+    );
+  }
+
+  _renderQuickTriageBar() {
+    const isImpossible = this._filters.riskFlag === "IMPOSSIBLE_TRAVEL";
+    const isEmail = this._filters.emailSent === "true";
+    const isNonAt = this._filters.excludeCountryCode.toUpperCase() === "AT";
+    const isVpn = this._filters.riskFlag === "VPN";
+    const isHosting = this._filters.riskFlag === "HOSTING";
+    const isAnyRisk = this._filters.riskFlag === "ANY";
+
+    return h("div", { className: "ga-quick-bar" },
+      h("span", { className: "ga-muted" }, "Quick filters:"),
+      h("button", {
+        type: "button",
+        className: `ga-quick-pill${isImpossible ? " ga-active-danger" : ""}`,
+        onClick: () => this._setQuickFilter("riskFlag", "IMPOSSIBLE_TRAVEL"),
+      }, "Impossible travel"),
+      h("button", {
+        type: "button",
+        className: `ga-quick-pill${isEmail ? " ga-active-warning" : ""}`,
+        onClick: () => this._setQuickFilter("emailSent", "true"),
+      }, "Email sent"),
+      h("button", {
+        type: "button",
+        className: `ga-quick-pill${isNonAt ? " ga-active" : ""}`,
+        onClick: () => this._setQuickFilter("excludeCountryCode", "AT"),
+      }, "Non-AT"),
+      h("button", {
+        type: "button",
+        className: `ga-quick-pill${isVpn ? " ga-active" : ""}`,
+        onClick: () => this._setQuickFilter("riskFlag", "VPN"),
+      }, "VPN"),
+      h("button", {
+        type: "button",
+        className: `ga-quick-pill${isHosting ? " ga-active" : ""}`,
+        onClick: () => this._setQuickFilter("riskFlag", "HOSTING"),
+      }, "Hosting / VPS"),
+      h("button", {
+        type: "button",
+        className: `ga-quick-pill${isAnyRisk ? " ga-active" : ""}`,
+        onClick: () => this._setQuickFilter("riskFlag", "ANY"),
+      }, "Any risk flag")
+    );
   }
 
   _renderPagination() {
-    const total = this._total;
-    const start = total === 0 ? 0 : this._first + 1;
-    const end = Math.min(this._first + this._max, total);
+    const hasExactTotal = typeof this._total === "number";
+    const count = this._items.length;
+    const start = count === 0 ? 0 : this._first + 1;
+    const end = count === 0 ? 0 : this._first + count;
     const hasPrev = this._first > 0;
-    const hasNext = this._first + this._max < total;
-    const lastPageFirst = total > 0 ? Math.floor((total - 1) / this._max) * this._max : 0;
+    const hasNext = hasExactTotal ? (this._first + this._max < this._total) : this._hasMore;
+    const lastPageFirst = hasExactTotal && this._total > 0
+      ? Math.floor((this._total - 1) / this._max) * this._max
+      : 0;
+    const rangeLabel = hasExactTotal
+      ? `${start} - ${Math.min(this._first + this._max, this._total)} of ${this._total}`
+      : (count === 0 ? "0 items" : `${start} - ${end}${hasNext ? "+" : ""}`);
 
     return h("div", { className: "ga-pagination" },
-      h("span", {}, `${start} - ${end} of ${total}`),
+      h("span", {}, rangeLabel),
       h("select", {
         className: "ga-select",
         "aria-label": "Items per page",
@@ -822,18 +1436,21 @@ class GeoAwareUserLoginsElement extends HTMLElement {
         disabled: !hasNext || this._loading,
         onClick: () => this._setPage(this._first + this._max),
       }, "›"),
-      h("button", {
-        type: "button",
-        className: "pf-v5-c-button pf-m-plain",
-        title: "Last page",
-        "aria-label": "Last page",
-        disabled: !hasNext || this._loading,
-        onClick: () => this._setPage(lastPageFirst),
-      }, "»")
+      hasExactTotal
+        ? h("button", {
+            type: "button",
+            className: "pf-v5-c-button pf-m-plain",
+            title: "Last page",
+            "aria-label": "Last page",
+            disabled: !hasNext || this._loading,
+            onClick: () => this._setPage(lastPageFirst),
+          }, "»")
+        : null
     );
   }
 
   _renderFilterDropdown() {
+    const idPrefix = this._mode === "realm" ? "ga-r" : "ga-u";
     const toggle = h("button", {
       type: "button",
       className: `pf-v5-c-menu-toggle${this._dropdownOpen ? " pf-m-expanded" : ""}`,
@@ -855,86 +1472,149 @@ class GeoAwareUserLoginsElement extends HTMLElement {
 
     const children = [toggle];
     if (this._dropdownOpen) {
+      const formFields = [];
+      if (this._mode === "realm") {
+        formFields.push(
+          h("label", { for: `${idPrefix}-user` }, "Username / ID"),
+          h("input", {
+            id: `${idPrefix}-user`,
+            type: "text",
+            className: "ga-input",
+            placeholder: "Exact username or user UUID",
+            value: this._draftFilters.username,
+            onInput: (e) => { this._draftFilters.username = e.target.value; },
+          })
+        );
+        if (this._federations.length > 0) {
+          formFields.push(
+            h("label", { for: `${idPrefix}-fed` }, "Federation"),
+            h("select", {
+              id: `${idPrefix}-fed`,
+              className: "ga-input",
+              onChange: (e) => { this._draftFilters.federationId = e.target.value; },
+            }, ...[
+              ["", "All federations"],
+              ...this._federations.map((f) => [f.id, f.name]),
+            ].map(([val, label]) => {
+              const opt = h("option", { value: val }, label);
+              if (this._draftFilters.federationId === val) opt.selected = true;
+              return opt;
+            }))
+          );
+        }
+      }
+
+      formFields.push(
+        h("label", { for: `${idPrefix}-ip` }, "IP address"),
+        h("input", {
+          id: `${idPrefix}-ip`,
+          type: "text",
+          className: "ga-input",
+          placeholder: "e.g. 143.50. or 193.170.x.x",
+          value: this._draftFilters.ipAddress,
+          onInput: (e) => { this._draftFilters.ipAddress = e.target.value; },
+        }),
+
+        h("label", { for: `${idPrefix}-country` }, "Country code"),
+        h("input", {
+          id: `${idPrefix}-country`,
+          type: "text",
+          className: "ga-input",
+          maxlength: "2",
+          placeholder: "e.g. AT, DE, US",
+          value: this._draftFilters.countryCode,
+          onInput: (e) => { this._draftFilters.countryCode = e.target.value; },
+        }),
+
+        h("label", { for: `${idPrefix}-ex-country` }, "Exclude country"),
+        h("input", {
+          id: `${idPrefix}-ex-country`,
+          type: "text",
+          className: "ga-input",
+          maxlength: "2",
+          placeholder: "e.g. AT",
+          value: this._draftFilters.excludeCountryCode,
+          onInput: (e) => { this._draftFilters.excludeCountryCode = e.target.value; },
+        }),
+
+        h("label", { for: `${idPrefix}-asn` }, "ASN"),
+        h("input", {
+          id: `${idPrefix}-asn`,
+          type: "text",
+          className: "ga-input",
+          placeholder: "e.g. AS1205 or 1205",
+          value: this._draftFilters.asn,
+          onInput: (e) => { this._draftFilters.asn = e.target.value; },
+        }),
+
+        h("label", { for: `${idPrefix}-from` }, "Date (from)"),
+        h("input", {
+          id: `${idPrefix}-from`,
+          type: "date",
+          className: "ga-input",
+          value: this._draftFilters.dateFrom,
+          onInput: (e) => { this._draftFilters.dateFrom = e.target.value; },
+        }),
+
+        h("label", { for: `${idPrefix}-to` }, "Date (to)"),
+        h("input", {
+          id: `${idPrefix}-to`,
+          type: "date",
+          className: "ga-input",
+          value: this._draftFilters.dateTo,
+          onInput: (e) => { this._draftFilters.dateTo = e.target.value; },
+        }),
+
+        h("label", { for: `${idPrefix}-search` }, "Search"),
+        h("input", {
+          id: `${idPrefix}-search`,
+          type: "text",
+          className: "ga-input",
+          placeholder: "Provider, domain, browser, OS, User-Agent",
+          value: this._draftFilters.search,
+          onInput: (e) => { this._draftFilters.search = e.target.value; },
+        }),
+
+        h("label", { for: `${idPrefix}-email` }, "Notification"),
+        h("select", {
+          id: `${idPrefix}-email`,
+          className: "ga-input",
+          onChange: (e) => { this._draftFilters.emailSent = e.target.value; },
+        }, ...[
+          ["", "All logins"],
+          ["true", "Email sent"],
+          ["false", "No email sent"],
+        ].map(([val, label]) => {
+          const opt = h("option", { value: val }, label);
+          if (this._draftFilters.emailSent === val) opt.selected = true;
+          return opt;
+        })),
+
+        h("label", { for: `${idPrefix}-risk` }, "Risk flag"),
+        h("select", {
+          id: `${idPrefix}-risk`,
+          className: "ga-input",
+          onChange: (e) => { this._draftFilters.riskFlag = e.target.value; },
+        }, ...[
+          ["", "All logins"],
+          ["ANY", "Any risk flag"],
+          ["IMPOSSIBLE_TRAVEL", "Impossible travel"],
+          ["VPN", "VPN"],
+          ["HOSTING", "Hosting / VPS"],
+          ["RELAY", "Privacy relay"],
+        ].map(([val, label]) => {
+          const opt = h("option", { value: val }, label);
+          if (this._draftFilters.riskFlag === val) opt.selected = true;
+          return opt;
+        }))
+      );
+
       const form = h("form", {
         className: "ga-dropdown-panel",
         onSubmit: (e) => this._applyFilters(e),
         onClick: (e) => e.stopPropagation(),
       },
-        h("div", { className: "ga-form-grid" },
-          h("label", { for: "ga-f-ip" }, "IP address"),
-          h("input", {
-            id: "ga-f-ip",
-            type: "text",
-            className: "ga-input",
-            placeholder: "e.g. 143.50. or 193.170.x.x",
-            value: this._draftFilters.ipAddress,
-            onInput: (e) => { this._draftFilters.ipAddress = e.target.value; },
-          }),
-
-          h("label", { for: "ga-f-country" }, "Country code"),
-          h("input", {
-            id: "ga-f-country",
-            type: "text",
-            className: "ga-input",
-            maxlength: "2",
-            placeholder: "e.g. AT, DE, US",
-            value: this._draftFilters.countryCode,
-            onInput: (e) => { this._draftFilters.countryCode = e.target.value; },
-          }),
-
-          h("label", { for: "ga-f-asn" }, "ASN"),
-          h("input", {
-            id: "ga-f-asn",
-            type: "text",
-            className: "ga-input",
-            placeholder: "e.g. AS1205 or 1205",
-            value: this._draftFilters.asn,
-            onInput: (e) => { this._draftFilters.asn = e.target.value; },
-          }),
-
-          h("label", { for: "ga-f-from" }, "Date (from)"),
-          h("input", {
-            id: "ga-f-from",
-            type: "date",
-            className: "ga-input",
-            value: this._draftFilters.dateFrom,
-            onInput: (e) => { this._draftFilters.dateFrom = e.target.value; },
-          }),
-
-          h("label", { for: "ga-f-to" }, "Date (to)"),
-          h("input", {
-            id: "ga-f-to",
-            type: "date",
-            className: "ga-input",
-            value: this._draftFilters.dateTo,
-            onInput: (e) => { this._draftFilters.dateTo = e.target.value; },
-          }),
-
-          h("label", { for: "ga-f-search" }, "Search"),
-          h("input", {
-            id: "ga-f-search",
-            type: "text",
-            className: "ga-input",
-            placeholder: "Provider, domain, browser, OS, User-Agent",
-            value: this._draftFilters.search,
-            onInput: (e) => { this._draftFilters.search = e.target.value; },
-          }),
-
-          h("label", { for: "ga-f-email" }, "Notification"),
-          h("select", {
-            id: "ga-f-email",
-            className: "ga-input",
-            onChange: (e) => { this._draftFilters.emailSent = e.target.value; },
-          }, ...[
-            ["", "All logins"],
-            ["true", "Email sent"],
-            ["false", "No email sent"],
-          ].map(([val, label]) => {
-            const opt = h("option", { value: val }, label);
-            if (this._draftFilters.emailSent === val) opt.selected = true;
-            return opt;
-          }))
-        ),
+        h("div", { className: "ga-form-grid" }, ...formFields),
         h("div", { className: "ga-form-actions" },
           h("button", { type: "submit", className: "pf-v5-c-button pf-m-primary" }, "Search"),
           h("button", {
@@ -950,6 +1630,19 @@ class GeoAwareUserLoginsElement extends HTMLElement {
     return h("div", { className: "ga-dropdown-wrap" }, ...children);
   }
 
+  _formatChipValue(key, value) {
+    if (key === "federationId") {
+      return this._resolveFederationLabel(value);
+    }
+    if (key === "emailSent") {
+      return value === "true" ? "Email sent" : "No email sent";
+    }
+    if (key === "riskFlag") {
+      return RISK_FLAG_LABELS[value] || value;
+    }
+    return value;
+  }
+
   _renderChips() {
     const active = this._activeFilterEntries();
     if (active.length === 0) return null;
@@ -962,9 +1655,7 @@ class GeoAwareUserLoginsElement extends HTMLElement {
             h("ul", { className: "pf-v5-c-chip-group__list", role: "list" },
               h("li", { className: "pf-v5-c-chip-group__list-item" },
                 h("div", { className: "pf-v5-c-chip" },
-                  h("span", { className: "pf-v5-c-chip__text" },
-                    key === "emailSent" ? (value === "true" ? "Email sent" : "No email sent") : value
-                  ),
+                  h("span", { className: "pf-v5-c-chip__text" }, this._formatChipValue(key, value)),
                   h("span", { className: "pf-v5-c-chip__actions" },
                     h("button", {
                       type: "button",
@@ -989,7 +1680,9 @@ class GeoAwareUserLoginsElement extends HTMLElement {
 
   _formatCountry(item) {
     if (item.country && item.countryCode) return `${item.country} (${item.countryCode})`;
-    return item.country || item.countryCode || "—";
+    if (item.country || item.countryCode) return item.country || item.countryCode;
+    if (isPrivateIpAddress(item.ipAddress)) return "Private";
+    return "—";
   }
 
   _formatProvider(item) {
@@ -1003,15 +1696,11 @@ class GeoAwareUserLoginsElement extends HTMLElement {
     return item.deviceBrowser || os || item.deviceType || "—";
   }
 
-  _renderDetailGroup(term, value, extraClass = "") {
-    return h("div", { className: "pf-v5-c-description-list__group" },
-      h("dt", { className: "pf-v5-c-description-list__term" },
-        h("span", { className: "pf-v5-c-description-list__text" }, term)
-      ),
-      h("dd", { className: "pf-v5-c-description-list__description" },
-        h("div", { className: `pf-v5-c-description-list__text ${extraClass}`.trim() }, value ?? "—")
-      )
-    );
+  _renderDetailGroup(term, valueNode, extraClass = "") {
+    return [
+      h("dt", {}, term),
+      h("dd", { className: extraClass || null }, valueNode ?? "—"),
+    ];
   }
 
   _renderTable() {
@@ -1042,7 +1731,9 @@ class GeoAwareUserLoginsElement extends HTMLElement {
           h("div", { className: "pf-v5-c-empty-state__body" },
             hasFilters
               ? "Try adjusting or clearing your search filters."
-              : "GeoAware login records for this user will appear here after they sign in."
+              : (this._mode === "realm"
+                  ? "GeoAware login records for this realm will appear here as users sign in."
+                  : "GeoAware login records for this user will appear here after they sign in.")
           ),
           h("div", { className: "pf-v5-c-empty-state__footer" },
             h("button", {
@@ -1055,12 +1746,14 @@ class GeoAwareUserLoginsElement extends HTMLElement {
       );
     }
 
+    const colSpan = this._mode === "realm" ? "7" : "6";
     const thead = h("thead", { className: "pf-v5-c-table__thead" },
       h("tr", { className: "pf-v5-c-table__tr" },
         h("th", { className: "pf-v5-c-table__th", scope: "col", style: "width: 40px;" }),
+        this._mode === "realm" ? h("th", { className: "pf-v5-c-table__th", scope: "col" }, "User") : null,
         h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Time"),
         h("th", { className: "pf-v5-c-table__th", scope: "col" }, "IP address"),
-        h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Country"),
+        h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Country & Flags"),
         h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Provider"),
         h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Device")
       )
@@ -1070,9 +1763,78 @@ class GeoAwareUserLoginsElement extends HTMLElement {
       const expanded = this._expandedIds.has(item.id);
       const isStudo = typeof item.userAgent === "string" && item.userAgent.includes("StudoBrowser");
       const emailSent = Boolean(item.emailSent);
+      const riskNames = Array.isArray(item.riskFlagNames) ? item.riskFlagNames : [];
+      const isImpossible = riskNames.includes("IMPOSSIBLE_TRAVEL");
       const timeText = item.timestamp ? DATE_FORMATTER.format(new Date(item.timestamp)) : "—";
 
-      const summaryRow = h("tr", { className: `pf-v5-c-table__tr${emailSent ? " ga-row-email-sent" : ""}` },
+      let rowClass = "pf-v5-c-table__tr";
+      if (isImpossible) {
+        rowClass += " ga-row-impossible-travel";
+      } else if (emailSent) {
+        rowClass += " ga-row-email-sent";
+      }
+
+      const badges = [];
+      for (const flagName of riskNames) {
+        const badge = formatRiskBadge(flagName);
+        if (badge) badges.push(badge);
+      }
+      if (emailSent) {
+        badges.push(h("span", {
+          className: "ga-badge ga-badge-warning",
+          title: "Unknown-location warning email was sent for this login",
+        }, "Email sent"));
+      }
+
+      const userCell = this._mode === "realm"
+        ? h("td", { className: "pf-v5-c-table__td", "data-label": "User" },
+            item.userId
+              ? h("span", { className: "ga-user-cell" },
+                  h("a", {
+                    href: this._buildUserGeoAwareHref(item.userId),
+                    className: "ga-user-link",
+                    title: `Open ${item.username || item.userId}'s GeoAware tab`,
+                  }, item.username || item.userId),
+                  h("button", {
+                    type: "button",
+                    className: "ga-mini-filter-btn",
+                    title: `Filter realm logins to ${item.username || item.userId}`,
+                    "aria-label": `Filter realm logins to ${item.username || item.userId}`,
+                    onClick: () => this._pivotFilter("username", item.username || item.userId),
+                  }, "⌕")
+                )
+              : "—"
+          )
+        : null;
+
+      const ipNode = item.ipAddress
+        ? h("button", {
+            type: "button",
+            className: "ga-pivot-btn ga-mono",
+            title: `Filter by IP ${item.ipAddress}`,
+            onClick: () => this._pivotFilter("ipAddress", item.ipAddress),
+          }, item.ipAddress)
+        : "—";
+
+      const countryNode = item.countryCode
+        ? h("button", {
+            type: "button",
+            className: "ga-pivot-btn",
+            title: `Filter by country ${item.countryCode}`,
+            onClick: () => this._pivotFilter("countryCode", item.countryCode),
+          }, this._formatCountry(item))
+        : this._formatCountry(item);
+
+      const providerNode = item.asn
+        ? h("button", {
+            type: "button",
+            className: "ga-pivot-btn",
+            title: `Filter by ${item.asn}`,
+            onClick: () => this._pivotFilter("asn", item.asn),
+          }, this._formatProvider(item))
+        : this._formatProvider(item);
+
+      const summaryRow = h("tr", { className: rowClass },
         h("td", { className: "pf-v5-c-table__td pf-v5-c-table__toggle" },
           h("button", {
             type: "button",
@@ -1082,16 +1844,17 @@ class GeoAwareUserLoginsElement extends HTMLElement {
             onClick: () => this._toggleExpand(item),
           }, expanded ? "▾" : "▸")
         ),
+        userCell,
         h("td", { className: "pf-v5-c-table__td", "data-label": "Time" }, timeText),
-        h("td", { className: "pf-v5-c-table__td ga-mono", "data-label": "IP address" }, item.ipAddress || "—"),
-        h("td", { className: "pf-v5-c-table__td", "data-label": "Country" },
-          this._formatCountry(item),
-          emailSent ? h("span", { className: "ga-badge-warning", title: "Unknown-location warning email was sent for this login" }, "Email sent") : null
+        h("td", { className: "pf-v5-c-table__td", "data-label": "IP address" }, ipNode),
+        h("td", { className: "pf-v5-c-table__td", "data-label": "Country & Flags" },
+          countryNode,
+          badges.length > 0 ? h("span", { className: "ga-badges" }, ...badges) : null
         ),
-        h("td", { className: "pf-v5-c-table__td", "data-label": "Provider" }, this._formatProvider(item)),
+        h("td", { className: "pf-v5-c-table__td", "data-label": "Provider" }, providerNode),
         h("td", { className: "pf-v5-c-table__td", "data-label": "Device" },
           this._formatDevice(item),
-          isStudo ? h("span", { className: "ga-badge" }, "Studo App") : null
+          isStudo ? h("span", { className: "ga-badge", style: "margin-left: 0.4rem;" }, "Studo App") : null
         )
       );
 
@@ -1099,20 +1862,67 @@ class GeoAwareUserLoginsElement extends HTMLElement {
       if (expanded) {
         const uaText = item.userAgent || "Not recorded (migrated v1 record)";
         const uaClass = item.userAgent ? "ga-mono ga-ua-text" : "ga-muted";
+        let detailsBoxClass = "ga-details-box";
+        if (isImpossible) detailsBoxClass += " ga-details-impossible-travel";
+        else if (emailSent) detailsBoxClass += " ga-details-email-sent";
+
+        const ipDetailNode = item.ipAddress
+          ? h("span", {},
+              h("span", { className: "ga-mono" }, item.ipAddress),
+              h("a", {
+                href: `https://ipinfo.io/${encodeURIComponent(item.ipAddress)}`,
+                target: "_blank",
+                rel: "noopener noreferrer",
+                className: "ga-ext-link",
+              }, "ipinfo.io ↗")
+            )
+          : "—";
+
+        const asnDetailNode = item.asn
+          ? h("span", {},
+              h("span", { className: "ga-mono" }, item.asn),
+              h("a", {
+                href: `https://bgp.he.net/${encodeURIComponent(item.asn)}`,
+                target: "_blank",
+                rel: "noopener noreferrer",
+                className: "ga-ext-link",
+              }, "bgp.he.net ↗")
+            )
+          : "—";
+
+        const riskDetailNode = riskNames.length > 0
+          ? h("span", { className: "ga-badges", style: "margin-left: 0;" },
+              ...riskNames.map(formatRiskBadge).filter(Boolean))
+          : "None";
+
+        const federationDetailNode = this._mode === "realm" && item.federationName
+          ? (item.federationId
+              ? h("button", {
+                  type: "button",
+                  className: "ga-pivot-btn",
+                  title: `Filter by federation ${item.federationName}`,
+                  onClick: () => this._pivotFilter("federationId", item.federationId),
+                }, item.federationName)
+              : item.federationName)
+          : null;
+
         const detailRow = h("tr", { className: "pf-v5-c-table__tr pf-v5-c-table__expandable-row pf-m-expanded" },
-          h("td", { className: "pf-v5-c-table__td", colspan: "6" },
-            h("div", { className: `ga-details-box${emailSent ? " ga-details-email-sent" : ""}` },
-              h("dl", { className: "pf-v5-c-description-list pf-m-horizontal pf-m-compact" },
-                this._renderDetailGroup("Notification email", emailSent ? "Sent" : "Not sent"),
-                this._renderDetailGroup("User-Agent", uaText, uaClass),
-                this._renderDetailGroup("ASN", item.asn || "—"),
-                this._renderDetailGroup("AS Domain", item.asDomain || "—"),
-                this._renderDetailGroup("AS Name", item.asName || "—"),
-                this._renderDetailGroup("OS", [item.deviceOs, item.deviceOsVersion].filter(Boolean).join(" ") || "—"),
-                this._renderDetailGroup("Browser", item.deviceBrowser || "—"),
-                this._renderDetailGroup("Device Type", item.deviceType || "—"),
-                this._renderDetailGroup("Mobile", item.deviceIsMobile === null || item.deviceIsMobile === undefined ? "—" : (item.deviceIsMobile ? "Yes" : "No")),
-                this._renderDetailGroup("Record ID", item.id != null ? String(item.id) : "—", "ga-mono")
+          h("td", { className: "pf-v5-c-table__td", colspan: colSpan },
+            h("div", { className: detailsBoxClass },
+              h("dl", { className: "ga-details-grid" },
+                ...(federationDetailNode ? this._renderDetailGroup("User federation", federationDetailNode) : []),
+                ...this._renderDetailGroup("Risk flags", riskDetailNode),
+                ...this._renderDetailGroup("Notification email", emailSent ? "Sent" : "Not sent"),
+                ...this._renderDetailGroup("IP address", ipDetailNode),
+                ...this._renderDetailGroup("ASN", asnDetailNode),
+                ...this._renderDetailGroup("AS Domain", item.asDomain || "—"),
+                ...this._renderDetailGroup("AS Name", item.asName || "—"),
+                ...this._renderDetailGroup("User-Agent", uaText, uaClass),
+                ...this._renderDetailGroup("OS", [item.deviceOs, item.deviceOsVersion].filter(Boolean).join(" ") || "—"),
+                ...this._renderDetailGroup("Browser", item.deviceBrowser || "—"),
+                ...this._renderDetailGroup("Device Type", item.deviceType || "—"),
+                ...this._renderDetailGroup("Mobile", item.deviceIsMobile === null || item.deviceIsMobile === undefined ? "—" : (item.deviceIsMobile ? "Yes" : "No")),
+                ...this._renderDetailGroup("Record ID", item.id != null ? String(item.id) : "—", "ga-mono")
               ),
               this._renderKeycloakEventsSection(item)
             )
@@ -1127,16 +1937,46 @@ class GeoAwareUserLoginsElement extends HTMLElement {
     return h("table", {
       className: "pf-v5-c-table pf-m-grid-md pf-m-compact",
       role: "grid",
-      "aria-label": "GeoAware user login history",
+      "aria-label": this._mode === "realm" ? "GeoAware realm login history" : "GeoAware user login history",
     }, thead, ...tbodies);
+  }
+
+  _renderFederationQuickSelect() {
+    if (this._mode !== "realm" || this._federations.length === 0) return null;
+    return h("select", {
+      className: "ga-select",
+      style: "max-width: 260px;",
+      "aria-label": "Filter by user federation",
+      title: "Filter by user federation / LDAP source",
+      disabled: this._loading,
+      onChange: (e) => {
+        const val = e.target.value;
+        this._filters.federationId = val;
+        this._draftFilters.federationId = val;
+        this._first = 0;
+        this._expandedIds.clear();
+        this._fetchLogins();
+      },
+    }, ...[
+      ["", "All federations"],
+      ...this._federations.map((f) => [f.id, f.name]),
+    ].map(([val, label]) => {
+      const opt = h("option", { value: val }, label);
+      if (this._filters.federationId === val) opt.selected = true;
+      return opt;
+    }));
   }
 
   _render() {
     this.textContent = "";
+    const hasFilters = this._activeFilterEntries().length > 0;
     const root = h("div", { className: "ga-root" },
+      this._renderSummaryBar(),
+      this._renderQuickTriageBar(),
       h("div", { className: "ga-toolbar-row" },
         h("div", { className: "ga-toolbar-left" },
           this._renderFilterDropdown(),
+          this._renderFederationQuickSelect(),
           h("button", {
             type: "button",
             className: "pf-v5-c-button pf-m-secondary",
@@ -1144,19 +1984,22 @@ class GeoAwareUserLoginsElement extends HTMLElement {
             onClick: () => {
               this._eventsCache.clear();
               this._fetchLogins();
+              if (this._mode === "user") {
+                this._fetchSummary();
+              }
             },
           }, "Refresh"),
           h("button", {
             type: "button",
             className: "pf-v5-c-button pf-m-secondary",
-            disabled: this._loading || this._exporting || this._total === 0,
-            title: this._activeFilterEntries().length > 0
+            disabled: this._loading || this._exporting || this._items.length === 0,
+            title: hasFilters
               ? "Export all matching login records as CSV"
-              : "Export all login records for this user as CSV",
+              : "Export all login records as CSV",
             onClick: () => this._exportCsv(),
           }, this._exporting
             ? "Exporting…"
-            : (this._activeFilterEntries().length > 0 ? "Export CSV (filtered)" : "Export CSV"))
+            : (hasFilters ? "Export CSV (filtered)" : "Export CSV"))
         ),
         h("div", { className: "ga-toolbar-right" }, this._renderPagination())
       ),
@@ -1170,23 +2013,53 @@ class GeoAwareUserLoginsElement extends HTMLElement {
   }
 }
 
+class GeoAwareUserLoginsElement extends GeoAwareLoginsBaseElement {
+  constructor() {
+    super("user");
+  }
+}
+
+class GeoAwareRealmLoginsElement extends GeoAwareLoginsBaseElement {
+  constructor() {
+    super("realm");
+  }
+}
+
 if (!customElements.get("geoaware-user-logins")) {
   customElements.define("geoaware-user-logins", GeoAwareUserLoginsElement);
 }
-
-// --- Keycloak 26.8.x Declarative UI Tab mount shim ---
-
-function parseGeoAwareUserRoute() {
-  const hash = window.location.hash || "";
-  const match = hash.match(TAB_ROUTE_REGEX) || window.location.pathname.match(TAB_ROUTE_REGEX);
-  if (!match) return null;
-  return {
-    realm: decodeURIComponent(match[1]),
-    userId: decodeURIComponent(match[2]),
-  };
+if (!customElements.get("geoaware-realm-logins")) {
+  customElements.define("geoaware-realm-logins", GeoAwareRealmLoginsElement);
 }
 
-function findActiveTabSection() {
+// --- Keycloak 26.8.x Declarative UI mount shim (User Tab + Realm Page) ---
+
+function parseActiveGeoAwareRoute() {
+  const hash = window.location.hash || "";
+  const path = window.location.pathname || "";
+
+  const userMatch = hash.match(USER_TAB_ROUTE_REGEX) || path.match(USER_TAB_ROUTE_REGEX);
+  if (userMatch) {
+    return {
+      mode: "user",
+      realm: decodeURIComponent(userMatch[1]),
+      userId: decodeURIComponent(userMatch[2]),
+    };
+  }
+
+  const realmMatch = hash.match(REALM_PAGE_ROUTE_REGEX) || path.match(REALM_PAGE_ROUTE_REGEX);
+  if (realmMatch) {
+    return {
+      mode: "realm",
+      realm: decodeURIComponent(realmMatch[1]),
+      userId: "",
+    };
+  }
+
+  return null;
+}
+
+function findActiveUserTabSection() {
   const panels = document.querySelectorAll("section.pf-v5-c-tab-content");
   for (const panel of panels) {
     if (!panel.hidden && panel.offsetParent !== null) {
@@ -1199,47 +2072,118 @@ function findActiveTabSection() {
   return null;
 }
 
+function findActiveRealmPageSection() {
+  const main = document.querySelector("main") || document.getElementById("main-page");
+  if (!main) return null;
+  const sections = main.querySelectorAll("section.pf-v5-c-page__main-section");
+  for (const section of sections) {
+    if (section.offsetParent === null) continue;
+    // PageList renders a light, p-0 main section containing ViewHeader + KeycloakDataTable
+    if (section.classList.contains("pf-v5-u-p-0") && section.querySelector('[data-testid="view-header"]')) {
+      return section;
+    }
+  }
+  return null;
+}
+
 let mountedElement = null;
-let hiddenForm = null;
+let mountedMode = null;
+let realmHostSection = null;
+let hiddenNodes = [];
+
+function unmountAll() {
+  if (mountedElement && mountedElement.parentNode) {
+    mountedElement.parentNode.removeChild(mountedElement);
+  }
+  if (realmHostSection) {
+    realmHostSection.classList.remove("ga-realm-host");
+    realmHostSection = null;
+  }
+  for (const node of hiddenNodes) {
+    node.style.display = "";
+  }
+  hiddenNodes = [];
+  mountedElement = null;
+  mountedMode = null;
+}
+
+function hideNodeWithoutRemoving(node) {
+  if (!node || node.style.display === "none") return;
+  node.style.display = "none";
+  if (!hiddenNodes.includes(node)) {
+    hiddenNodes.push(node);
+  }
+}
 
 function syncMount() {
-  const route = parseGeoAwareUserRoute();
+  const route = parseActiveGeoAwareRoute();
   if (!route) {
-    if (mountedElement && mountedElement.parentNode) {
-      mountedElement.parentNode.removeChild(mountedElement);
+    if (mountedElement || hiddenNodes.length > 0) {
+      unmountAll();
     }
-    if (hiddenForm) {
-      hiddenForm.style.display = "";
-      hiddenForm = null;
-    }
-    mountedElement = null;
     return;
   }
 
-  const container = findActiveTabSection();
-  if (!container) return;
-
-  // Hide the empty Declarative UI PageHandler form without removing React-owned DOM nodes
-  const form = container.querySelector("form.keycloak__form");
-  if (form && form.style.display !== "none") {
-    form.style.display = "none";
-    hiddenForm = form;
+  if (mountedMode && mountedMode !== route.mode) {
+    unmountAll();
   }
 
-  if (!mountedElement || mountedElement.parentNode !== container) {
-    if (mountedElement && mountedElement.parentNode) {
-      mountedElement.parentNode.removeChild(mountedElement);
+  if (route.mode === "user") {
+    const container = findActiveUserTabSection();
+    if (!container) return;
+
+    const form = container.querySelector("form.keycloak__form");
+    if (form) {
+      hideNodeWithoutRemoving(form);
     }
-    mountedElement = document.createElement("geoaware-user-logins");
-    container.appendChild(mountedElement);
+
+    if (!mountedElement || mountedElement.parentNode !== container) {
+      if (mountedElement && mountedElement.parentNode) {
+        mountedElement.parentNode.removeChild(mountedElement);
+      }
+      mountedElement = document.createElement("geoaware-user-logins");
+      mountedMode = "user";
+      container.appendChild(mountedElement);
+    }
+
+    mountedElement.configure({
+      realm: route.realm,
+      userId: route.userId,
+      adminBaseUrl: ADMIN_BASE_URL,
+      getAccessToken: defaultGetAccessToken,
+    });
+    return;
   }
 
-  mountedElement.configure({
-    realm: route.realm,
-    userId: route.userId,
-    adminBaseUrl: ADMIN_BASE_URL,
-    getAccessToken: defaultGetAccessToken,
-  });
+  if (route.mode === "realm") {
+    const container = findActiveRealmPageSection();
+    if (!container) return;
+
+    container.classList.add("ga-realm-host");
+    realmHostSection = container;
+
+    // Hide the empty Declarative UI PageList table/empty-state siblings while preserving ViewHeader
+    for (const child of Array.from(container.children)) {
+      if (child === mountedElement) continue;
+      if (child.querySelector && child.querySelector('[data-testid="view-header"]')) continue;
+      hideNodeWithoutRemoving(child);
+    }
+
+    if (!mountedElement || mountedElement.parentNode !== container) {
+      if (mountedElement && mountedElement.parentNode) {
+        mountedElement.parentNode.removeChild(mountedElement);
+      }
+      mountedElement = document.createElement("geoaware-realm-logins");
+      mountedMode = "realm";
+      container.appendChild(mountedElement);
+    }
+
+    mountedElement.configure({
+      realm: route.realm,
+      adminBaseUrl: ADMIN_BASE_URL,
+      getAccessToken: defaultGetAccessToken,
+    });
+  }
 }
 
 installFetchTokenObserver();
@@ -1258,9 +2202,9 @@ window.addEventListener("hashchange", scheduleSync);
 window.addEventListener("popstate", scheduleSync);
 
 const observer = new MutationObserver(() => {
-  if (parseGeoAwareUserRoute()) {
+  if (parseActiveGeoAwareRoute()) {
     scheduleSync();
-  } else if (mountedElement) {
+  } else if (mountedElement || hiddenNodes.length > 0) {
     scheduleSync();
   }
 });

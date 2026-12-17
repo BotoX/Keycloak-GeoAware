@@ -4,6 +4,7 @@ import java.util.List;
 
 public record LoginRecordPageRepresentation(
         List<LoginRecordRepresentation> items,
-        long total
+        Long total,
+        boolean hasMore
 ) {
 }

@@ -5,9 +5,18 @@ import jakarta.persistence.PessimisticLockException;
 import lombok.extern.jbosslog.JBossLog;
 import org.b2code.geoip.GeoIpInfo;
 import org.b2code.geoip.GeoIpProvider;
+import org.b2code.persistence.entity.LoginRecordEntity;
 import org.b2code.persistence.repository.LoginRecordRepository;
+import org.b2code.risk.DeviceFingerprint;
+import org.b2code.risk.ImpossibleTravelDetector;
+import org.b2code.risk.ImpossibleTravelPolicy;
+import org.b2code.risk.NetworkClassification;
+import org.b2code.risk.NetworkIntelProvider;
+import org.b2code.risk.RiskFlags;
 import org.hibernate.exception.ConstraintViolationException;
 import org.hibernate.exception.LockAcquisitionException;
+import org.keycloak.common.util.Time;
+import org.keycloak.device.DeviceRepresentationProvider;
 import org.keycloak.events.Event;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.ModelDuplicateException;
@@ -19,21 +28,27 @@ import org.keycloak.sessions.AuthenticationSessionModel;
 import java.sql.SQLException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.SQLTransactionRollbackException;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
+import java.util.Locale;
 
 @JBossLog
 public class JpaLoginHistoryProvider implements LoginHistoryProvider {
 
     static final int MAX_RECORD_ATTEMPTS = 3;
+    static final int RECENT_LOGINS_LOOKBACK_LIMIT = 10;
 
     private final KeycloakSession session;
     private final GeoIpProvider geoIpProvider;
     private final LoginRecordRepository loginRecordRepository;
+    private final NetworkIntelProvider networkIntelProvider;
 
     public JpaLoginHistoryProvider(KeycloakSession session) {
         this.session = session;
         this.geoIpProvider = session.getProvider(GeoIpProvider.class);
         this.loginRecordRepository = session.getProvider(LoginRecordRepository.class);
+        this.networkIntelProvider = session.getProvider(NetworkIntelProvider.class);
         checkEventListenerConfigured();
     }
 
@@ -44,14 +59,64 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
         }
         GeoIpInfo geoIpInfo = geoIpProvider.getIpInfo(event.getIpAddress());
         Instant timestamp = Instant.ofEpochMilli(event.getTime());
+        NetworkClassification classification = networkIntelProvider != null
+                ? networkIntelProvider.classify(geoIpInfo)
+                : NetworkClassification.NONE;
+        int baseRiskFlags = classification.toRiskFlags();
+        DeviceFingerprint currentDevice = DeviceFingerprint.from(rawUserAgent, device);
+        ImpossibleTravelPolicy basePolicy = networkIntelProvider != null
+                ? networkIntelProvider.getImpossibleTravelPolicy()
+                : ImpossibleTravelPolicy.DEFAULT;
 
         for (int attempt = 1; attempt <= MAX_RECORD_ATTEMPTS; attempt++) {
             try {
                 KeycloakModelUtils.runJobInTransaction(session.getKeycloakSessionFactory(), txSession -> {
-                    txSession.getProvider(LoginRecordRepository.class)
-                            .recordLogin(event.getUserId(), timestamp, geoIpInfo, device, rawUserAgent, emailSent);
-                    log.debugf("Tracked login for user %s from %s (%s, emailSent=%s)",
-                            event.getUserId(), geoIpInfo.ip(), geoIpInfo.countryCode(), emailSent);
+                    LoginRecordRepository txRepo = txSession.getProvider(LoginRecordRepository.class);
+                    NetworkIntelProvider txIntel = txSession.getProvider(NetworkIntelProvider.class);
+                    NetworkIntelProvider effectiveIntel = txIntel != null ? txIntel : networkIntelProvider;
+                    ImpossibleTravelPolicy policy = effectiveIntel != null
+                            ? effectiveIntel.getImpossibleTravelPolicy()
+                            : basePolicy;
+                    int riskFlags = baseRiskFlags;
+
+                    Instant lookbackStart = timestamp.minus(Duration.ofMinutes(Math.max(1, policy.maxLookbackMinutes())));
+                    List<LoginRecordEntity> recent = txRepo.findRecentLogins(
+                            event.getUserId(), lookbackStart, RECENT_LOGINS_LOOKBACK_LIMIT);
+                    ImpossibleTravelDetector.DetectionResult travel = ImpossibleTravelDetector.evaluate(
+                            geoIpInfo,
+                            timestamp,
+                            classification,
+                            currentDevice,
+                            recent,
+                            effectiveIntel,
+                            policy.withSuppressOnVpn(true), // VPN suppresses IMPOSSIBLE_TRAVEL flag while keeping VPN flag
+                            country -> policy.familiarCountryMinAgeHours() > 0 && txRepo.hasCleanCountryHistoryBefore(
+                                    event.getUserId(),
+                                    country,
+                                    timestamp.minus(Duration.ofHours(policy.familiarCountryMinAgeHours()))
+                            )
+                    );
+                    if (travel.impossibleTravel()) {
+                        riskFlags |= RiskFlags.IMPOSSIBLE_TRAVEL;
+                        String speedLabel = Double.isFinite(travel.impliedSpeedKmh())
+                                ? String.format(Locale.ROOT, "%.0fkm/h", travel.impliedSpeedKmh())
+                                : "instant";
+                        log.warnf("GeoAware impossible travel detected: userId=%s, fromCountry=%s, toCountry=%s, minDistanceKm=%.0f, deltaSeconds=%d, impliedSpeed=%s, sameDevice=%s, familiarCountry=%s, ip=%s, asn=%s",
+                                event.getUserId(),
+                                travel.previousCountryCode(),
+                                geoIpInfo.countryCode(),
+                                travel.minDistanceKm(),
+                                travel.deltaSeconds(),
+                                speedLabel,
+                                travel.sameDevice(),
+                                travel.familiarCountry(),
+                                geoIpInfo.ip(),
+                                geoIpInfo.formattedAsn());
+                    }
+
+                    txRepo.recordLogin(event.getUserId(), timestamp, geoIpInfo, device, rawUserAgent, emailSent, riskFlags);
+                    log.debugf("Tracked login for user %s from %s (%s, emailSent=%s, riskFlags=%d)",
+                            event.getUserId(), geoIpInfo.ip(), geoIpInfo.countryCode(), emailSent, riskFlags);
                 });
                 return;
             } catch (RuntimeException e) {
@@ -94,9 +159,76 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
         if (userId == null) {
             return false;
         }
-        String ip = session.getContext().getConnection().getRemoteAddr();
-        GeoIpInfo geoIpInfo = geoIpProvider.getIpInfo(ip);
+        GeoIpInfo geoIpInfo = getCurrentGeoIpInfo();
+        if (geoIpInfo == null) {
+            return false;
+        }
         return !loginRecordRepository.hasCountryBeenUsed(userId, geoIpInfo.countryCode());
+    }
+
+    @Override
+    public boolean isImpossibleTravel(int windowMinutes, boolean triggerOnVpn, boolean triggerOnHosting) {
+        String userId = getAuthenticatedUserId();
+        if (userId == null) {
+            return false;
+        }
+        GeoIpInfo geoIpInfo = getCurrentGeoIpInfo();
+        if (geoIpInfo == null) {
+            return false;
+        }
+        NetworkClassification classification = networkIntelProvider != null
+                ? networkIntelProvider.classify(geoIpInfo)
+                : NetworkClassification.NONE;
+
+        if (classification.trusted() || classification.relay()) {
+            return false;
+        }
+        if (triggerOnVpn && classification.vpn()) {
+            return true;
+        }
+        if (triggerOnHosting && classification.hosting()) {
+            return true;
+        }
+
+        ImpossibleTravelPolicy basePolicy = networkIntelProvider != null
+                ? networkIntelProvider.getImpossibleTravelPolicy()
+                : ImpossibleTravelPolicy.DEFAULT;
+        ImpossibleTravelPolicy policy = (windowMinutes > 0
+                ? basePolicy.withMaxLookbackMinutes(windowMinutes)
+                : basePolicy).withSuppressOnVpn(true);
+
+        DeviceRepresentationProvider deviceProvider = session.getProvider(DeviceRepresentationProvider.class);
+        DeviceRepresentation device = deviceProvider != null ? deviceProvider.deviceRepresentation() : null;
+        String rawUserAgent = RequestUserAgentHelper.extract(session);
+        DeviceFingerprint currentDevice = DeviceFingerprint.from(rawUserAgent, device);
+
+        Instant now = Instant.ofEpochMilli(Time.currentTimeMillis());
+        List<LoginRecordEntity> recent = loginRecordRepository.findRecentLogins(
+                userId, now.minus(Duration.ofMinutes(Math.max(1, policy.maxLookbackMinutes()))), RECENT_LOGINS_LOOKBACK_LIMIT);
+        ImpossibleTravelDetector.DetectionResult result = ImpossibleTravelDetector.evaluate(
+                geoIpInfo,
+                now,
+                classification,
+                currentDevice,
+                recent,
+                networkIntelProvider,
+                policy,
+                country -> policy.familiarCountryMinAgeHours() > 0 && loginRecordRepository.hasCleanCountryHistoryBefore(
+                        userId,
+                        country,
+                        now.minus(Duration.ofHours(policy.familiarCountryMinAgeHours()))
+                )
+        );
+        return result.impossibleTravel();
+    }
+
+    @Override
+    public GeoIpInfo getCurrentGeoIpInfo() {
+        if (session.getContext() == null || session.getContext().getConnection() == null) {
+            return null;
+        }
+        String ip = session.getContext().getConnection().getRemoteAddr();
+        return geoIpProvider.getIpInfo(ip);
     }
 
     private String getAuthenticatedUserId() {

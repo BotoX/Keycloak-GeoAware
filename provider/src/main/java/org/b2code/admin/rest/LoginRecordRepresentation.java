@@ -4,10 +4,16 @@ import org.b2code.geoip.CountryResolver;
 import org.b2code.persistence.entity.AsnEntity;
 import org.b2code.persistence.entity.LoginRecordEntity;
 import org.b2code.persistence.entity.UserAgentEntity;
+import org.b2code.risk.RiskFlags;
+
+import java.util.List;
 
 public record LoginRecordRepresentation(
         Long id,
         String userId,
+        String username,
+        String federationId,
+        String federationName,
         long timestamp,
         String ipAddress,
         String countryCode,
@@ -21,16 +27,31 @@ public record LoginRecordRepresentation(
         String deviceBrowser,
         String deviceType,
         Boolean deviceIsMobile,
-        boolean emailSent
+        boolean emailSent,
+        int riskFlags,
+        List<String> riskFlagNames
 ) {
 
     public static LoginRecordRepresentation fromEntity(LoginRecordEntity entity) {
+        return fromEntity(entity, null, null, null);
+    }
+
+    public static LoginRecordRepresentation fromEntity(
+            LoginRecordEntity entity,
+            String username,
+            String federationId,
+            String federationName
+    ) {
         AsnEntity asnEntity = entity.getAsn();
         UserAgentEntity uaEntity = entity.getUserAgent();
+        int flags = entity.getRiskFlags();
 
         return new LoginRecordRepresentation(
                 entity.getId(),
                 entity.getUserId(),
+                username,
+                federationId,
+                federationName,
                 entity.getTime() != null ? entity.getTime().toEpochMilli() : 0L,
                 entity.getIpAddress(),
                 entity.getCountryCode(),
@@ -44,7 +65,9 @@ public record LoginRecordRepresentation(
                 uaEntity != null ? uaEntity.getBrowser() : null,
                 uaEntity != null ? uaEntity.getDeviceType() : null,
                 uaEntity != null ? uaEntity.getMobile() : null,
-                entity.isEmailSent()
+                entity.isEmailSent(),
+                flags,
+                RiskFlags.toNames(flags)
         );
     }
 }

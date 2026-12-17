@@ -1,5 +1,5 @@
 [Unit]
-Description=Update IPinfo Lite MMDB database
+Description=Update IPinfo Lite MMDB and GeoAware network-intel feeds
 Wants=network-online.target
 After=network-online.target
 

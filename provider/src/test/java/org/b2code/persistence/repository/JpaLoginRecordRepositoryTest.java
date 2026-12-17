@@ -15,6 +15,7 @@ import org.b2code.geoip.GeoIpInfo;
 import org.b2code.persistence.entity.AsnEntity;
 import org.b2code.persistence.entity.LoginRecordEntity;
 import org.b2code.persistence.entity.UserAgentEntity;
+import org.b2code.risk.RiskFlags;
 import org.hibernate.cfg.Configuration;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -49,6 +50,9 @@ class JpaLoginRecordRepositoryTest {
 
         @Column(name = "REALM_ID", length = 255)
         public String realmId;
+
+        @Column(name = "FEDERATION_LINK", length = 255)
+        public String federationLink;
     }
 
     @BeforeEach
@@ -56,8 +60,12 @@ class JpaLoginRecordRepositoryTest {
         try (Connection conn = DriverManager.getConnection(JDBC_URL, DB_USER, DB_PASS);
              Statement st = conn.createStatement()) {
             st.execute("DROP ALL OBJECTS");
-            st.execute("CREATE TABLE USER_ENTITY (ID VARCHAR(36) NOT NULL PRIMARY KEY, REALM_ID VARCHAR(255))");
-            st.execute("INSERT INTO USER_ENTITY (ID, REALM_ID) VALUES ('user-1', 'UniGraz'), ('user-2', 'UniGraz'), ('user-other', 'OtherRealm')");
+            st.execute("CREATE TABLE USER_ENTITY (ID VARCHAR(36) NOT NULL PRIMARY KEY, REALM_ID VARCHAR(255), FEDERATION_LINK VARCHAR(255))");
+            st.execute("INSERT INTO USER_ENTITY (ID, REALM_ID, FEDERATION_LINK) VALUES "
+                    + "('user-1', 'UniGraz', 'fed-pers'), "
+                    + "('user-2', 'UniGraz', 'fed-stud'), "
+                    + "('user-local', 'UniGraz', NULL), "
+                    + "('user-other', 'OtherRealm', 'fed-pers')");
 
             Database database = DatabaseFactory.getInstance()
                     .findCorrectDatabaseImplementation(new JdbcConnection(conn));
@@ -207,6 +215,56 @@ class JpaLoginRecordRepositoryTest {
     }
 
     @Test
+    void filtersByFederationIdIncludingLocalAndSelectiveIndexPath() {
+        Instant base = Instant.parse("2026-12-16T12:00:00Z");
+        inTx(() -> {
+            repository.recordLogin("user-1", base,
+                    new GeoIpInfo("143.50.1.1", "AT", "Austria", 1114L, "uni-graz.at", "UniGraz"),
+                    null, "UA1", false, RiskFlags.NONE);
+            repository.recordLogin("user-1", base.plus(5, ChronoUnit.MINUTES),
+                    new GeoIpInfo("73.15.20.1", "US", "United States", 7922L, "comcast.net", "Comcast"),
+                    null, "UA2", true, RiskFlags.IMPOSSIBLE_TRAVEL);
+            repository.recordLogin("user-2", base.plus(10, ChronoUnit.MINUTES),
+                    new GeoIpInfo("80.109.10.5", "AT", "Austria", 8447L, "a1.net", "A1"),
+                    null, "UA1", false, RiskFlags.NONE);
+            repository.recordLogin("user-local", base.plus(15, ChronoUnit.MINUTES),
+                    new GeoIpInfo("143.50.10.10", "AT", "Austria", 1114L, "uni-graz.at", "UniGraz"),
+                    null, "UA1", false, RiskFlags.NONE);
+            // Same federation ID in another realm must be isolated
+            repository.recordLogin("user-other", base.plus(20, ChronoUnit.MINUTES),
+                    new GeoIpInfo("1.1.1.1", "AU", "Australia", 13335L, "cloudflare.com", "Cloudflare"),
+                    null, "UA1", false, RiskFlags.IMPOSSIBLE_TRAVEL);
+        });
+        em.clear();
+
+        // Unfiltered federation query (uses small-federation probe IN (:userIds))
+        LoginRecordFilter persFilter = LoginRecordFilter.builder().realmId("UniGraz").federationId("fed-pers").build();
+        assertEquals(2L, repository.countFiltered(persFilter));
+        assertEquals(2, repository.findFiltered(persFilter, 0, 10).size());
+
+        LoginRecordFilter studFilter = LoginRecordFilter.builder().realmId("UniGraz").federationId("fed-stud").build();
+        assertEquals(1L, repository.countFiltered(studFilter));
+        assertEquals("user-2", repository.findFiltered(studFilter, 0, 10).getFirst().getUserId());
+
+        // Local (non-federated) users
+        LoginRecordFilter localFilter = LoginRecordFilter.builder()
+                .realmId("UniGraz").federationId(LoginRecordFilter.LOCAL_FEDERATION).build();
+        assertEquals(1L, repository.countFiltered(localFilter));
+        assertEquals("user-local", repository.findFiltered(localFilter, 0, 10).getFirst().getUserId());
+
+        // Non-existent federation short-circuits cleanly to empty
+        LoginRecordFilter missingFed = LoginRecordFilter.builder().realmId("UniGraz").federationId("fed-none").build();
+        assertEquals(0L, repository.countFiltered(missingFed));
+        assertTrue(repository.findFiltered(missingFed, 0, 10).isEmpty());
+
+        // Combined with selective riskFlag filter (uses INNER JOIN UserEntity path)
+        LoginRecordFilter persRisk = LoginRecordFilter.builder()
+                .realmId("UniGraz").federationId("fed-pers").riskFlagMask(RiskFlags.IMPOSSIBLE_TRAVEL).build();
+        assertEquals(1L, repository.countFiltered(persRisk));
+        assertEquals("73.15.20.1", repository.findFiltered(persRisk, 0, 10).getFirst().getIpAddress());
+    }
+
+    @Test
     void cleanupDeletesExpiredLoginsAndPrunesOrphanLookups() {
         Instant oldTime = Instant.now().minus(40, ChronoUnit.DAYS);
         Instant recentTime = Instant.now().minus(1, ChronoUnit.HOURS);
@@ -254,6 +312,62 @@ class JpaLoginRecordRepositoryTest {
         byte[] fromEntity = UserAgentEntity.computeHash(null, "Windows", "10", "Chrome/130", "Other", false);
         byte[] expected = UserAgentEntity.sha256("v1\u0000Windows\u000010\u0000Chrome/130\u0000Other\u00000");
         assertArrayEquals(expected, fromEntity);
+    }
+
+    @Test
+    void filtersByRiskFlagsExcludeCountryAndSummarizesUser() {
+        Instant base = Instant.parse("2026-12-16T10:00:00Z");
+        inTx(() -> {
+            repository.recordLogin("user-1", base,
+                    new GeoIpInfo("143.50.1.1", "AT", "Austria", 1205L, "uni-graz.at", "UniGraz"),
+                    null, "UA1", false, RiskFlags.NONE);
+            repository.recordLogin("user-1", base.plus(10, ChronoUnit.MINUTES),
+                    new GeoIpInfo("185.65.134.10", "NL", "Netherlands", 9009L, "m247.com", "M247"),
+                    null, "UA1", true, RiskFlags.VPN | RiskFlags.HOSTING);
+            repository.recordLogin("user-1", base.plus(20, ChronoUnit.MINUTES),
+                    new GeoIpInfo("73.15.20.1", "US", "United States", 7922L, "comcast.net", "Comcast"),
+                    null, "UA2", true, RiskFlags.IMPOSSIBLE_TRAVEL);
+            repository.recordLogin("user-1", base.plus(30, ChronoUnit.MINUTES),
+                    new GeoIpInfo("104.28.10.2", "AT", "Austria", 714L, "apple.com", "Apple"),
+                    null, "UA2", false, RiskFlags.RELAY);
+            repository.recordLogin("user-1", base.plus(35, ChronoUnit.MINUTES),
+                    new GeoIpInfo("10.20.30.40", null, null, null, null, null),
+                    null, "UA2", false, RiskFlags.NONE);
+        });
+        em.clear();
+
+        assertEquals(1L, repository.countFiltered(LoginRecordFilter.builder()
+                .userId("user-1").riskFlagMask(RiskFlags.IMPOSSIBLE_TRAVEL).build()));
+        assertEquals(1L, repository.countFiltered(LoginRecordFilter.builder()
+                .userId("user-1").riskFlagMask(RiskFlags.VPN).build()));
+        assertEquals(3L, repository.countFiltered(LoginRecordFilter.builder()
+                .userId("user-1").riskFlagMask(RiskFlags.ALL_KNOWN_MASK).build()));
+        assertEquals(2L, repository.countFiltered(LoginRecordFilter.builder()
+                .userId("user-1").excludeCountryCode("AT").build()),
+                "Non-AT filter must exclude private/null-country IPs such as 10.0.0.0/8");
+
+        List<LoginRecordEntity> recent = repository.findRecentLogins("user-1", base.plus(15, ChronoUnit.MINUTES), 5);
+        assertEquals(3, recent.size());
+        assertEquals("10.20.30.40", recent.get(0).getIpAddress());
+        assertEquals("104.28.10.2", recent.get(1).getIpAddress());
+        assertEquals("73.15.20.1", recent.get(2).getIpAddress());
+
+        UserLoginSummary summary = repository.summarizeUser("user-1");
+        assertEquals(5L, summary.totalLogins());
+        assertEquals(2L, summary.emailSentCount());
+        assertEquals(1L, summary.impossibleTravelCount());
+        assertEquals(1L, summary.vpnCount());
+        assertEquals(1L, summary.hostingCount());
+        assertEquals(1L, summary.relayCount());
+        assertEquals("AT", summary.countries().getFirst());
+        assertEquals(3, summary.countries().size());
+
+        // Historical clean country familiarity lookup
+        assertTrue(repository.hasCleanCountryHistoryBefore("user-1", "AT", base.plus(5, ChronoUnit.MINUTES)));
+        assertFalse(repository.hasCleanCountryHistoryBefore("user-1", "AT", base));
+        // US and NL rows have non-zero RISK_FLAGS (IMPOSSIBLE_TRAVEL / VPN) so they do not count as clean familiarity
+        assertFalse(repository.hasCleanCountryHistoryBefore("user-1", "US", base.plus(2, ChronoUnit.DAYS)));
+        assertFalse(repository.hasCleanCountryHistoryBefore("user-1", "NL", base.plus(2, ChronoUnit.DAYS)));
     }
 
     private static DeviceRepresentation device(String os, String osVersion, String browser, String deviceType, boolean mobile) {

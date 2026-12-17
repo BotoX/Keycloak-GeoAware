@@ -8,12 +8,17 @@ import java.time.Instant;
 public record LoginRecordFilter(
         String userId,
         String realmId,
+        String federationId,
         String ipAddress,
         String countryCode,
+        String excludeCountryCode,
         Long asn,
         Instant dateFrom,
         Instant dateTo,
         String search,
-        Boolean emailSent
+        Boolean emailSent,
+        Integer riskFlagMask
 ) {
+    /** Sentinel value for {@link #federationId()} matching local (non-federated) users. */
+    public static final String LOCAL_FEDERATION = "__LOCAL__";
 }

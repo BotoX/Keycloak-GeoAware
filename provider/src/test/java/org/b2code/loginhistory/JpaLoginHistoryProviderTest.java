@@ -2,7 +2,13 @@ package org.b2code.loginhistory;
 
 import org.b2code.geoip.GeoIpInfo;
 import org.b2code.geoip.GeoIpProvider;
+import org.b2code.persistence.entity.LoginRecordEntity;
+import org.b2code.persistence.entity.UserAgentEntity;
 import org.b2code.persistence.repository.LoginRecordRepository;
+import org.b2code.risk.ImpossibleTravelPolicy;
+import org.b2code.risk.NetworkClassification;
+import org.b2code.risk.NetworkIntelProvider;
+import org.b2code.risk.RiskFlags;
 import org.hibernate.exception.ConstraintViolationException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -17,6 +23,8 @@ import java.sql.SQLException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.SQLTransactionRollbackException;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -54,6 +62,7 @@ class JpaLoginHistoryProviderTest {
             return txSession;
         });
 
+        when(txRepository.findRecentLogins(any(), any(), anyInt())).thenReturn(List.of());
         when(geoIpProvider.getIpInfo("89.47.191.6")).thenReturn(
                 new GeoIpInfo("89.47.191.6", "SE", "Sweden", 1653L, "sunet.se", "SUNET")
         );
@@ -64,7 +73,7 @@ class JpaLoginHistoryProviderTest {
     @Test
     void retriesOnConcurrentDuplicateKeyAndSucceeds() {
         AtomicInteger calls = new AtomicInteger();
-        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean())).thenAnswer(inv -> {
+        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt())).thenAnswer(inv -> {
             if (calls.incrementAndGet() == 1) {
                 throw new ConstraintViolationException(
                         "Duplicate entry",
@@ -85,14 +94,15 @@ class JpaLoginHistoryProviderTest {
                 any(GeoIpInfo.class),
                 any(DeviceRepresentation.class),
                 eq("Mozilla/5.0"),
-                eq(true)
+                eq(true),
+                eq(RiskFlags.NONE)
         );
     }
 
     @Test
     void retriesOnMariaDbDeadlockAndSucceeds() {
         AtomicInteger calls = new AtomicInteger();
-        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean())).thenAnswer(inv -> {
+        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt())).thenAnswer(inv -> {
             if (calls.incrementAndGet() == 1) {
                 throw new RuntimeException(
                         "Deadlock",
@@ -109,25 +119,61 @@ class JpaLoginHistoryProviderTest {
 
     @Test
     void doesNotRetryNonConcurrencyExceptions() {
-        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean()))
+        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt()))
                 .thenThrow(new IllegalStateException("Unexpected failure"));
 
         assertThrows(IllegalStateException.class,
                 () -> provider.track(new DeviceRepresentation(), "Mozilla/5.0", loginEvent(), false));
 
-        verify(txRepository, times(1)).recordLogin(any(), any(), any(), any(), any(), anyBoolean());
+        verify(txRepository, times(1)).recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt());
     }
 
     @Test
     void rethrowsAfterExhaustingMaxAttempts() {
-        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean()))
+        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt()))
                 .thenThrow(new RuntimeException(new SQLException("Duplicate", "23000")));
 
         assertThrows(RuntimeException.class,
                 () -> provider.track(new DeviceRepresentation(), "Mozilla/5.0", loginEvent(), false));
 
         verify(txRepository, times(JpaLoginHistoryProvider.MAX_RECORD_ATTEMPTS))
-                .recordLogin(any(), any(), any(), any(), any(), anyBoolean());
+                .recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt());
+    }
+
+    @Test
+    void flagsImpossibleTravelAndHostingWhenRecentLoginInDistantCountry() {
+        NetworkIntelProvider intel = mock(NetworkIntelProvider.class);
+        when(intel.getImpossibleTravelPolicy()).thenReturn(ImpossibleTravelPolicy.DEFAULT);
+        when(intel.classify(any(GeoIpInfo.class))).thenReturn(new NetworkClassification(false, false, false, true));
+        when(intel.classify(eq("80.109.10.5"), isNull())).thenReturn(NetworkClassification.NONE);
+        when(outerSession.getProvider(NetworkIntelProvider.class)).thenReturn(intel);
+
+        Event event = loginEvent();
+        Instant now = Instant.ofEpochMilli(event.getTime());
+        LoginRecordEntity recentAt = LoginRecordEntity.builder()
+                .id(1L)
+                .userId("user-1")
+                .time(now.minus(15, ChronoUnit.MINUTES))
+                .ipAddress("80.109.10.5")
+                .countryCode("AT")
+                .userAgent(UserAgentEntity.from("Mozilla/5.0 (Windows NT 10.0) Firefox/132.0", null))
+                .riskFlags(RiskFlags.NONE)
+                .build();
+        when(txRepository.findRecentLogins(eq("user-1"), any(), anyInt())).thenReturn(List.of(recentAt));
+        when(txRepository.hasCleanCountryHistoryBefore(eq("user-1"), eq("SE"), any())).thenReturn(false);
+
+        JpaLoginHistoryProvider intelProvider = new JpaLoginHistoryProvider(outerSession);
+        intelProvider.track(new DeviceRepresentation(), "Mozilla/5.0", event, false);
+
+        verify(txRepository).recordLogin(
+                eq("user-1"),
+                eq(now),
+                any(GeoIpInfo.class),
+                any(DeviceRepresentation.class),
+                eq("Mozilla/5.0"),
+                eq(false),
+                eq(RiskFlags.IMPOSSIBLE_TRAVEL | RiskFlags.HOSTING)
+        );
     }
 
     private static Event loginEvent() {

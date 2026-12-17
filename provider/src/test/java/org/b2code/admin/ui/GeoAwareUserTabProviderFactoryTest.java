@@ -21,4 +21,14 @@ class GeoAwareUserTabProviderFactoryTest {
         assertEquals("/:realm/users/:id/:tab", metadata.get("path"));
         assertEquals(Map.of("tab", "geoaware"), metadata.get("params"));
     }
+
+    @Test
+    void exposesDeclarativeUiRealmPageMetadata() {
+        GeoAwareRealmPageProviderFactory factory = new GeoAwareRealmPageProviderFactory();
+
+        assertEquals("geoaware", factory.getId());
+        assertNotNull(factory.getHelpText());
+        assertFalse(factory.getHelpText().isBlank());
+        assertTrue(factory.getConfigProperties().isEmpty());
+    }
 }

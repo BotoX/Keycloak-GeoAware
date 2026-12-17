@@ -4,6 +4,7 @@ import com.google.auto.service.AutoService;
 import lombok.extern.jbosslog.JBossLog;
 import org.b2code.ServerInfoAwareFactory;
 import org.b2code.persistence.repository.LoginRecordRepository;
+import org.b2code.risk.NetworkIntelProvider;
 import org.keycloak.Config;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
@@ -73,7 +74,7 @@ public class JpaLoginHistoryProviderFactory extends ServerInfoAwareFactory imple
 
     @Override
     public Set<Class<? extends Provider>> dependsOn() {
-        return Set.of(LoginRecordRepository.class);
+        return Set.of(LoginRecordRepository.class, NetworkIntelProvider.class);
     }
 
     @Override

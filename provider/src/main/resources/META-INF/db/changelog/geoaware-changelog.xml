@@ -15,6 +15,9 @@
     <property name="asn.type" value="INT UNSIGNED" dbms="mariadb,mysql"/>
     <property name="asn.type" value="BIGINT" dbms="h2,postgresql,oracle,mssql"/>
 
+    <property name="smallint.unsigned" value="SMALLINT UNSIGNED" dbms="mariadb,mysql"/>
+    <property name="smallint.unsigned" value="SMALLINT" dbms="h2,postgresql,oracle,mssql"/>
+
     <changeSet id="geoaware-v2-init" author="geoaware">
         <preConditions onFail="MARK_RAN">
             <not>
@@ -101,6 +104,48 @@
         </createIndex>
 
         <createIndex indexName="idx_geoaware_login_time" tableName="geoaware_login">
+            <column name="TIMESTAMP"/>
+        </createIndex>
+    </changeSet>
+
+    <changeSet id="geoaware-v2-risk-flags" author="geoaware">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <columnExists tableName="geoaware_login" columnName="RISK_FLAGS"/>
+            </not>
+        </preConditions>
+
+        <addColumn tableName="geoaware_login">
+            <column name="RISK_FLAGS" type="${smallint.unsigned}" defaultValueNumeric="0">
+                <constraints nullable="false"/>
+            </column>
+        </addColumn>
+    </changeSet>
+
+    <changeSet id="geoaware-v2-realm-indexes" author="geoaware">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <indexExists tableName="geoaware_login" indexName="idx_geoaware_login_risk_time"/>
+            </not>
+        </preConditions>
+
+        <createIndex indexName="idx_geoaware_login_risk_time" tableName="geoaware_login">
+            <column name="RISK_FLAGS"/>
+            <column name="TIMESTAMP"/>
+        </createIndex>
+
+        <createIndex indexName="idx_geoaware_login_email_time" tableName="geoaware_login">
+            <column name="EMAIL_SENT"/>
+            <column name="TIMESTAMP"/>
+        </createIndex>
+
+        <createIndex indexName="idx_geoaware_login_ip_time" tableName="geoaware_login">
+            <column name="IP_ADDRESS"/>
+            <column name="TIMESTAMP"/>
+        </createIndex>
+
+        <createIndex indexName="idx_geoaware_login_country_time" tableName="geoaware_login">
+            <column name="COUNTRY_CODE"/>
             <column name="TIMESTAMP"/>
         </createIndex>
     </changeSet>

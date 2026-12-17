@@ -12,16 +12,20 @@ import org.b2code.persistence.entity.LoginRecordEntity;
 import org.b2code.persistence.entity.UserAgentEntity;
 import org.b2code.persistence.repository.LoginRecordFilter;
 import org.b2code.persistence.repository.LoginRecordRepository;
+import org.b2code.persistence.repository.UserLoginSummary;
+import org.b2code.risk.RiskFlags;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.keycloak.component.ComponentModel;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
 import org.keycloak.models.UserProvider;
 import org.keycloak.services.resources.admin.fgap.AdminPermissionEvaluator;
 import org.keycloak.services.resources.admin.fgap.UserPermissionEvaluator;
+import org.keycloak.storage.UserStorageProvider;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -32,6 +36,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -124,6 +129,7 @@ class GeoAwareAdminResourceTest {
                         .mobile(false)
                         .build())
                 .emailSent(true)
+                .riskFlags(RiskFlags.IMPOSSIBLE_TRAVEL | RiskFlags.HOSTING)
                 .build();
 
         when(repository.findFiltered(any(), eq(0), eq(100))).thenReturn(List.of(entity));
@@ -131,7 +137,7 @@ class GeoAwareAdminResourceTest {
 
         GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
         LoginRecordPageRepresentation page = resource.getUserLogins(
-                "user-1", "143.50.", "at", "AS1205", "2026-12-01", "2026-12-16", "graz", true, -5, 500);
+                "user-1", "143.50.", "at", null, "AS1205", "2026-12-01", "2026-12-16", "graz", true, "IMPOSSIBLE_TRAVEL", -5, 500);
 
         verify(userAuth).requireView(user);
 
@@ -145,6 +151,7 @@ class GeoAwareAdminResourceTest {
         assertEquals(Instant.parse("2026-12-01T00:00:00Z"), captured.dateFrom());
         assertEquals(Instant.parse("2026-12-16T23:59:59.999999999Z"), captured.dateTo());
         assertEquals(Boolean.TRUE, captured.emailSent());
+        assertEquals(RiskFlags.IMPOSSIBLE_TRAVEL, captured.riskFlagMask());
 
         assertEquals(1L, page.total());
         assertEquals(1, page.items().size());
@@ -155,6 +162,7 @@ class GeoAwareAdminResourceTest {
         assertEquals("University of Graz", rep.asName());
         assertEquals("Mozilla/5.0 Chrome/130", rep.userAgent());
         assertTrue(rep.emailSent());
+        assertEquals(List.of("IMPOSSIBLE_TRAVEL", "HOSTING"), rep.riskFlagNames());
     }
 
     @Test
@@ -164,20 +172,22 @@ class GeoAwareAdminResourceTest {
 
         GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
         assertThrows(NotFoundException.class, () ->
-                resource.getUserLogins("missing", null, null, null, null, null, null, null, 0, 10));
+                resource.getUserLogins("missing", null, null, null, null, null, null, null, null, null, 0, 10));
     }
 
     @Test
-    void rejectsInvalidAsnOrDateWithBadRequest() {
+    void rejectsInvalidAsnDateOrRiskFlagWithBadRequest() {
         when(session.users()).thenReturn(userProvider);
         when(userProvider.getUserById(realm, "user-1")).thenReturn(user);
         when(auth.users()).thenReturn(userAuth);
 
         GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
         assertThrows(BadRequestException.class, () ->
-                resource.getUserLogins("user-1", null, null, "INVALID", null, null, null, null, 0, 10));
+                resource.getUserLogins("user-1", null, null, null, "INVALID", null, null, null, null, null, 0, 10));
         assertThrows(BadRequestException.class, () ->
-                resource.getUserLogins("user-1", null, null, null, "not-a-date", null, null, null, 0, 10));
+                resource.getUserLogins("user-1", null, null, null, null, "not-a-date", null, null, null, null, 0, 10));
+        assertThrows(BadRequestException.class, () ->
+                resource.getUserLogins("user-1", null, null, null, null, null, null, null, null, "BOGUS_FLAG", 0, 10));
     }
 
     @Test
@@ -206,6 +216,7 @@ class GeoAwareAdminResourceTest {
                         .mobile(false)
                         .build())
                 .emailSent(true)
+                .riskFlags(RiskFlags.VPN | RiskFlags.HOSTING)
                 .build();
 
         LoginRecordEntity second = LoginRecordEntity.builder()
@@ -215,6 +226,7 @@ class GeoAwareAdminResourceTest {
                 .ipAddress("89.47.191.6")
                 .countryCode("SE")
                 .emailSent(false)
+                .riskFlags(RiskFlags.NONE)
                 .build();
 
         // Simulate a full first batch followed by a partial second batch
@@ -224,7 +236,7 @@ class GeoAwareAdminResourceTest {
                 .thenReturn(List.of(second));
 
         GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
-        Response response = resource.exportUserLogins("user-1", null, null, null, null, null, null, null);
+        Response response = resource.exportUserLogins("user-1", null, null, null, null, null, null, null, null, null);
 
         verify(userAuth).requireView(user);
         assertEquals(200, response.getStatus());
@@ -237,8 +249,114 @@ class GeoAwareAdminResourceTest {
         String csv = new String((byte[]) response.getEntity(), StandardCharsets.UTF_8);
         String[] lines = csv.split("\r\n");
         assertEquals(1 + GeoAwareAdminResource.EXPORT_BATCH_SIZE + 1, lines.length);
-        assertEquals("id,timestamp,ipAddress,countryCode,country,asn,asDomain,asName,emailSent,deviceBrowser,deviceOs,deviceOsVersion,deviceType,deviceIsMobile,userAgent", lines[0]);
-        assertEquals("10,2026-12-16T20:00:00Z,143.50.1.2,AT,Austria,AS1205,uni-graz.at,\"University, \"\"Graz\"\"\",true,Chrome/130,Windows,10,Other,false,\"'=HYPERLINK(\"\"https://evil.example\"\")\"", lines[1]);
-        assertEquals("11,2026-12-16T21:00:00Z,89.47.191.6,SE,Sweden,,,,false,,,,,,", lines[lines.length - 1]);
+        assertEquals("id,timestamp,ipAddress,countryCode,country,asn,asDomain,asName,emailSent,riskFlags,deviceBrowser,deviceOs,deviceOsVersion,deviceType,deviceIsMobile,userAgent", lines[0]);
+        assertEquals("10,2026-12-16T20:00:00Z,143.50.1.2,AT,Austria,AS1205,uni-graz.at,\"University, \"\"Graz\"\"\",true,VPN;HOSTING,Chrome/130,Windows,10,Other,false,\"'=HYPERLINK(\"\"https://evil.example\"\")\"", lines[1]);
+        assertEquals("11,2026-12-16T21:00:00Z,89.47.191.6,SE,Sweden,,,,false,,,,,,,", lines[lines.length - 1]);
+    }
+
+    @Test
+    void returnsUserSummaryAndResolvesRealmLoginsWithUsernames() {
+        when(session.users()).thenReturn(userProvider);
+        when(userProvider.getUserById(realm, "user-1")).thenReturn(user);
+        when(userProvider.getUserByUsername(realm, "jdoe")).thenReturn(user);
+        when(user.getId()).thenReturn("user-1");
+        when(user.getUsername()).thenReturn("jdoe");
+        when(user.getFederationLink()).thenReturn("fed-pers");
+        when(realm.getId()).thenReturn("UniGraz");
+        when(realm.getName()).thenReturn("UniGraz");
+        ComponentModel persComp = new ComponentModel();
+        persComp.setId("fed-pers");
+        persComp.setName("pers.ad.uni-graz.at");
+        persComp.setProviderId("ldap");
+        ComponentModel studComp = new ComponentModel();
+        studComp.setId("fed-stud");
+        studComp.setName("stud.ad.uni-graz.at");
+        studComp.setProviderId("ldap");
+        when(realm.getStorageProviders(UserStorageProvider.class)).thenAnswer(inv -> Stream.of(studComp, persComp));
+        when(auth.users()).thenReturn(userAuth);
+        when(session.getProvider(LoginRecordRepository.class)).thenReturn(repository);
+
+        when(repository.summarizeUser("user-1")).thenReturn(
+                new UserLoginSummary(12L, 2L, 1L, 3L, 1L, 0L, List.of("AT", "US")));
+
+        GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
+
+        // Federation list sorted alphabetically + Local appended last
+        List<UserFederationRepresentation> feds = resource.getUserFederations();
+        assertEquals(3, feds.size());
+        assertEquals("pers.ad.uni-graz.at", feds.get(0).name());
+        assertEquals("stud.ad.uni-graz.at", feds.get(1).name());
+        assertEquals(LoginRecordFilter.LOCAL_FEDERATION, feds.get(2).id());
+
+        UserLoginSummaryRepresentation summary = resource.getUserSummary("user-1");
+        assertEquals(12L, summary.totalLogins());
+        assertEquals(1L, summary.impossibleTravelCount());
+        assertEquals(List.of("AT", "US"), summary.countries());
+
+        LoginRecordEntity row = LoginRecordEntity.builder()
+                .id(99L)
+                .userId("user-1")
+                .time(Instant.parse("2026-12-16T22:00:00Z"))
+                .ipAddress("73.15.20.1")
+                .countryCode("US")
+                .riskFlags(RiskFlags.IMPOSSIBLE_TRAVEL)
+                .build();
+        when(repository.findFiltered(any(), eq(0), eq(20))).thenReturn(List.of(row));
+        when(repository.countFiltered(any())).thenReturn(1L);
+
+        LoginRecordPageRepresentation realmPage = resource.getRealmLogins(
+                null, "jdoe", "fed-pers", null, null, "AT", null, null, null, null, null, "IMPOSSIBLE_TRAVEL", 0, 20);
+        assertEquals(1L, realmPage.total());
+        assertEquals("jdoe", realmPage.items().getFirst().username());
+        assertEquals("fed-pers", realmPage.items().getFirst().federationId());
+        assertEquals("pers.ad.uni-graz.at", realmPage.items().getFirst().federationName());
+        assertEquals(List.of("IMPOSSIBLE_TRAVEL"), realmPage.items().getFirst().riskFlagNames());
+
+        // Mismatched federation for resolved user returns empty without querying DB
+        LoginRecordPageRepresentation mismatch = resource.getRealmLogins(
+                null, "jdoe", "fed-stud", null, null, null, null, null, null, null, null, null, 0, 20);
+        assertEquals(0L, mismatch.total());
+        assertTrue(mismatch.items().isEmpty());
+
+        when(repository.findFiltered(any(), eq(0), eq(GeoAwareAdminResource.EXPORT_BATCH_SIZE))).thenReturn(List.of(row));
+        Response realmCsvResp = resource.exportRealmLogins(
+                null, "jdoe", "fed-pers", null, null, "AT", null, null, null, null, null, "IMPOSSIBLE_TRAVEL");
+        assertEquals(200, realmCsvResp.getStatus());
+        String realmCsv = new String((byte[]) realmCsvResp.getEntity(), StandardCharsets.UTF_8);
+        assertTrue(realmCsv.startsWith("id,userId,username,federation,timestamp,"));
+        assertTrue(realmCsv.contains("99,user-1,jdoe,pers.ad.uni-graz.at,2026-12-16T22:00:00Z,73.15.20.1,US,United States,,,,false,IMPOSSIBLE_TRAVEL,"));
+    }
+
+    @Test
+    void realmQueryWithoutUserFilterSkipsCountAndUsesHasMorePagination() {
+        when(realm.getId()).thenReturn("UniGraz");
+        when(realm.getStorageProviders(UserStorageProvider.class)).thenAnswer(inv -> Stream.empty());
+        when(auth.users()).thenReturn(userAuth);
+        when(session.users()).thenReturn(userProvider);
+        when(userProvider.getUserById(realm, "user-1")).thenReturn(user);
+        when(user.getUsername()).thenReturn("jdoe");
+        when(user.getFederationLink()).thenReturn(null);
+        when(session.getProvider(LoginRecordRepository.class)).thenReturn(repository);
+
+        LoginRecordEntity row = LoginRecordEntity.builder()
+                .id(1L)
+                .userId("user-1")
+                .time(Instant.parse("2026-12-16T22:00:00Z"))
+                .ipAddress("143.50.1.1")
+                .countryCode("AT")
+                .build();
+        // Return max + 1 = 3 rows when max = 2
+        when(repository.findFiltered(any(), eq(0), eq(3))).thenReturn(List.of(row, row, row));
+
+        GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
+        LoginRecordPageRepresentation page = resource.getRealmLogins(
+                null, null, null, null, null, null, null, null, null, null, null, null, 0, 2);
+
+        assertEquals(2, page.items().size());
+        assertEquals(LoginRecordFilter.LOCAL_FEDERATION, page.items().getFirst().federationId());
+        assertEquals("Local (non-federated)", page.items().getFirst().federationName());
+        assertNull(page.total());
+        assertTrue(page.hasMore());
+        verify(repository, never()).countFiltered(any());
     }
 }
