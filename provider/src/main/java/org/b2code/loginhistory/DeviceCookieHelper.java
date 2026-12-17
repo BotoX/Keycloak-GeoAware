@@ -32,7 +32,7 @@ public final class DeviceCookieHelper {
     public static final int DEVICE_ID_BYTES = 16;
     public static final int DEVICE_ID_HEX_LENGTH = DEVICE_ID_BYTES * 2;
     public static final int DEFAULT_COOKIE_DAYS = 90;
-    public static final int DEFAULT_SHARED_DEVICE_USER_THRESHOLD = 3;
+    public static final int DEFAULT_SHARED_DEVICE_USER_THRESHOLD = 2;
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final HexFormat HEX = HexFormat.of();

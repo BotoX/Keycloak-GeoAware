@@ -544,6 +544,161 @@ function ensureStyles() {
       color: #73bcf7;
       border-color: #2b9af3;
     }
+    .ga-tabs-wrap {
+      padding: 0 1rem;
+      border-bottom: 1px solid var(--pf-v5-global--BorderColor--100, #d2d2d2);
+      background: var(--pf-v5-global--BackgroundColor--100, #fff);
+    }
+    .ga-tabs-list {
+      display: flex;
+      flex-direction: row;
+      flex-wrap: nowrap;
+      align-items: stretch;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      gap: 0;
+    }
+    .ga-tabs-item {
+      display: flex;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+    .ga-tabs-link {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.6rem 1rem;
+      margin: 0 0 -1px 0;
+      background: transparent;
+      border: 0;
+      border-bottom: 3px solid transparent;
+      color: var(--pf-v5-global--Color--200, #6a6e73);
+      font-family: inherit;
+      font-size: var(--pf-v5-global--FontSize--md, 1rem);
+      font-weight: 400;
+      line-height: 1.5;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .ga-tabs-link:hover {
+      color: var(--pf-v5-global--Color--100, #151515);
+      border-bottom-color: var(--pf-v5-global--BorderColor--200, #8a8d90);
+    }
+    .ga-tabs-link:focus-visible {
+      outline: 2px solid var(--pf-v5-global--primary-color--100, #06c);
+      outline-offset: -2px;
+    }
+    .ga-tabs-item.ga-tab-current .ga-tabs-link {
+      color: var(--pf-v5-global--primary-color--100, #06c);
+      border-bottom-color: var(--pf-v5-global--primary-color--100, #06c);
+      font-weight: 500;
+    }
+    .ga-badge-shared {
+      background: #e5f5f4;
+      color: #005f60;
+      border: 1px solid #009596;
+      cursor: pointer;
+    }
+    .ga-badge-shared:hover {
+      background: #ccebe9;
+    }
+    .pf-v5-theme-dark .ga-badge-shared {
+      background: #003737;
+      color: #73c5c5;
+      border-color: #009596;
+    }
+    .pf-v5-theme-dark .ga-badge-shared:hover {
+      background: #004d4e;
+    }
+    .ga-badge-campus {
+      background: #eef7ed;
+      color: #1e4f18;
+      border: 1px solid #3e8635;
+    }
+    .pf-v5-theme-dark .ga-badge-campus {
+      background: #173814;
+      color: #95d58e;
+      border-color: #3e8635;
+    }
+    .ga-badge-external {
+      background: #fdf2e9;
+      color: #8a3d00;
+      border: 1px solid #ec7a08;
+    }
+    .pf-v5-theme-dark .ga-badge-external {
+      background: #472100;
+      color: #f4b678;
+      border-color: #ec7a08;
+    }
+    .ga-badge-ignored {
+      background: #eceeef;
+      color: #55595c;
+      border: 1px solid #b8bbbe;
+      font-weight: 500;
+    }
+    .pf-v5-theme-dark .ga-badge-ignored {
+      background: #2c2f33;
+      color: #a3a7ab;
+      border-color: #6a6e73;
+    }
+    .ga-quick-pill.ga-active-shared {
+      background: #009596;
+      border-color: #009596;
+      color: #fff;
+      font-weight: 600;
+    }
+    .ga-preview-users {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.25rem 0.45rem;
+      font-size: 0.85rem;
+    }
+    .ga-preview-more-btn {
+      background: none;
+      border: none;
+      padding: 0;
+      color: var(--pf-v5-global--primary-color--100, #06c);
+      cursor: pointer;
+      font-size: 0.82rem;
+    }
+    .ga-preview-more-btn:hover {
+      text-decoration: underline;
+    }
+    .ga-shared-users-box {
+      padding: 0.75rem 1.25rem 1rem;
+      background: var(--pf-v5-global--BackgroundColor--200, #f5f5f5);
+      border-left: 4px solid #009596;
+    }
+    .ga-shared-users-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem 1rem;
+      margin-bottom: 0.65rem;
+    }
+    .ga-shared-table-wrap {
+      overflow-x: auto;
+      background: var(--pf-v5-global--BackgroundColor--100, #fff);
+      border: 1px solid var(--pf-v5-global--BorderColor--100, #d2d2d2);
+    }
+    .ga-shared-search-form {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+    }
+    .ga-shared-search-input {
+      width: 240px;
+      padding: 0.3rem 0.55rem;
+      border: 1px solid var(--pf-v5-global--BorderColor--100, #8a8d90);
+      background: var(--pf-v5-global--BackgroundColor--100, #fff);
+      color: inherit;
+      border-radius: 3px;
+    }
     .ga-row-email-sent,
     .ga-row-email-sent > td {
       background-color: #fdf7e7 !important;
@@ -667,6 +822,7 @@ const RISK_FLAG_LABELS = {
   VPN: "VPN",
   HOSTING: "Hosting / VPS",
   RELAY: "Privacy relay",
+  SHARED_DEVICE: "Shared device",
 };
 
 const KC_EVENT_MATCH_WINDOW_MS = 3000;
@@ -719,7 +875,7 @@ function isPrivateIpAddress(ip) {
   return s === "::1" || s === "::" || s.startsWith("fc") || s.startsWith("fd") || s.startsWith("fe80:");
 }
 
-function formatRiskBadge(flagName) {
+function formatRiskBadge(flagName, includeShared = false) {
   switch (flagName) {
     case "IMPOSSIBLE_TRAVEL":
       return h("span", {
@@ -741,6 +897,13 @@ function formatRiskBadge(flagName) {
         className: "ga-badge ga-badge-relay",
         title: "Privacy relay (Apple iCloud Private Relay / Cloudflare WARP)",
       }, "Relay");
+    case "SHARED_DEVICE":
+      if (!includeShared) return null;
+      return h("span", {
+        className: "ga-badge ga-badge-shared",
+        style: "cursor: default;",
+        title: "Browser used by multiple distinct people",
+      }, "Shared device");
     default:
       return null;
   }
@@ -779,11 +942,31 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
     this._eventsCache = new Map();
     this._summary = null;
     this._federations = [];
+    this._activeTab = "logins"; // "logins" | "shared-devices" (realm mode only)
+    this._sharedDevices = [];
+    this._sharedTotal = null;
+    this._sharedHasMore = false;
+    this._sharedFirst = 0;
+    this._sharedLoaded = false;
+    this._sharedLoading = false;
+    this._sharedError = null;
+    this._sharedMinUsers = 2;
+    this._sharedMinUsersTouched = false;
+    this._sharedPersonAttribute = null;
+    this._sharedScope = "all"; // "all" | "campus" | "external"
+    this._sharedSort = "users"; // "users" | "lastSeen" | "logins"
+    this._sharedDeviceId = "";
+    this._sharedSearch = "";
+    this._sharedDraftSearch = "";
+    this._sharedExpandedIds = new Set();
+    this._sharedUsersCache = new Map();
+    this._appliedRouteKey = "";
     this._filters = this._emptyFilters();
     this._draftFilters = { ...this._filters };
     this._requestSeq = 0;
     this._summarySeq = 0;
     this._federationsSeq = 0;
+    this._sharedSeq = 0;
 
     this._onDocumentClick = (e) => {
       if (this._dropdownOpen && !this.querySelector(".ga-dropdown-wrap")?.contains(e.target)) {
@@ -798,9 +981,15 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
         if (nextMax !== this._max) {
           this._max = nextMax;
           this._first = 0;
+          this._sharedFirst = 0;
           this._expandedIds.clear();
+          this._sharedExpandedIds.clear();
           if (this.isConnected && this._isReady()) {
-            this._fetchLogins();
+            if (this._mode === "realm" && this._activeTab === "shared-devices") {
+              this._fetchSharedDevices();
+            } else {
+              this._fetchLogins();
+            }
           }
         }
       }
@@ -838,25 +1027,61 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
     });
   }
 
-  configure({ realm, userId, adminBaseUrl, getAccessToken }) {
+  configure({ realm, userId, adminBaseUrl, getAccessToken, tab, deviceId }) {
     const nextRealm = realm || "";
     const nextUserId = this._mode === "user" ? (userId || "") : "";
     const changed = nextRealm !== this._realm || nextUserId !== this._userId;
+    const routeTab = this._mode === "realm" && tab === "shared-devices" ? "shared-devices" : (this._mode === "realm" && tab === "logins" ? "logins" : "");
+    const routeDeviceId = this._mode === "realm" && deviceId ? String(deviceId).trim() : "";
+    const routeKey = `${nextRealm}|${routeTab}|${routeDeviceId}`;
+    const routeIntentChanged = this._mode === "realm" && Boolean(routeTab || routeDeviceId) && routeKey !== this._appliedRouteKey;
+
     this._realm = nextRealm;
     this._userId = nextUserId;
     if (adminBaseUrl) this._adminBaseUrl = adminBaseUrl.replace(/\/+$/, "");
     if (getAccessToken) this._getAccessToken = getAccessToken;
+
     if (changed && this.isConnected && this._isReady()) {
       this._first = 0;
       this._expandedIds.clear();
       this._eventsCache.clear();
       this._summary = null;
       this._federations = [];
-      this._fetchLogins();
+      this._activeTab = routeTab || "logins";
+      this._sharedDevices = [];
+      this._sharedTotal = null;
+      this._sharedHasMore = false;
+      this._sharedFirst = 0;
+      this._sharedLoaded = false;
+      this._sharedError = null;
+      this._sharedDeviceId = routeTab === "shared-devices" ? routeDeviceId : "";
+      this._sharedSearch = "";
+      this._sharedDraftSearch = "";
+      this._sharedScope = "all";
+      this._sharedExpandedIds.clear();
+      this._sharedUsersCache.clear();
+      this._appliedRouteKey = routeKey;
+
       if (this._mode === "user") {
+        this._fetchLogins();
         this._fetchSummary();
       } else if (this._mode === "realm") {
         this._fetchFederations();
+        if (this._activeTab === "shared-devices") {
+          this._fetchSharedDevices(Boolean(this._sharedDeviceId));
+        } else {
+          this._fetchLogins();
+        }
+      }
+      return;
+    }
+
+    if (routeIntentChanged && this.isConnected && this._isReady()) {
+      this._appliedRouteKey = routeKey;
+      if (routeTab === "shared-devices" || routeDeviceId) {
+        this._openSharedDevicesTab(routeDeviceId);
+      } else if (routeTab === "logins") {
+        this._switchTab("logins");
       }
     }
   }
@@ -942,6 +1167,228 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
     const match = this._federations.find((f) => f && f.id === federationId);
     if (match && match.name) return match.name;
     return federationId === "__LOCAL__" ? "Local (non-federated)" : federationId;
+  }
+
+  _switchTab(tab) {
+    if (this._mode !== "realm" || this._activeTab === tab) return;
+    this._activeTab = tab;
+    this._dropdownOpen = false;
+    if (tab === "shared-devices") {
+      if (!this._sharedLoaded) {
+        this._fetchSharedDevices(Boolean(this._sharedDeviceId));
+      } else {
+        this._render();
+      }
+    } else {
+      if (this._items.length === 0 && !this._loading && !this._error) {
+        this._fetchLogins();
+      } else {
+        this._render();
+      }
+    }
+  }
+
+  _openSharedDevicesTab(deviceId = "") {
+    if (this._mode !== "realm") return;
+    const normalizedId = deviceId ? String(deviceId).trim() : "";
+    this._activeTab = "shared-devices";
+    this._dropdownOpen = false;
+    this._sharedDeviceId = normalizedId;
+    this._sharedFirst = 0;
+    this._sharedExpandedIds.clear();
+    if (normalizedId) {
+      this._sharedScope = "all";
+      this._sharedSearch = "";
+      this._sharedDraftSearch = "";
+    }
+    this._fetchSharedDevices(Boolean(normalizedId));
+  }
+
+  _jumpToSharedDevice(deviceId) {
+    if (!deviceId) return;
+    const normalizedId = String(deviceId).trim();
+    if (this._mode === "realm") {
+      this._openSharedDevicesTab(normalizedId);
+      return;
+    }
+    const targetHref = this._buildRealmSharedDeviceHref(normalizedId);
+    if (targetHref.startsWith("#")) {
+      window.location.hash = targetHref;
+    } else {
+      window.location.assign(targetHref);
+    }
+  }
+
+  async _fetchSharedDevices(autoExpandSingle = false) {
+    if (this._mode !== "realm" || !this._realm) return;
+    const seq = ++this._sharedSeq;
+    this._sharedLoading = true;
+    this._sharedError = null;
+    this._render();
+
+    try {
+      const params = new URLSearchParams();
+      if (this._sharedMinUsersTouched) {
+        params.set("minUsers", String(this._sharedMinUsers));
+      }
+      if (this._sharedScope && this._sharedScope !== "all") {
+        params.set("scope", this._sharedScope);
+      }
+      if (this._sharedSort) {
+        params.set("sort", this._sharedSort);
+      }
+      if (this._sharedDeviceId) {
+        params.set("deviceId", this._sharedDeviceId);
+      }
+      if (this._sharedSearch) {
+        params.set("search", this._sharedSearch);
+      }
+      params.set("first", String(this._sharedFirst));
+      params.set("max", String(this._max));
+
+      const url = `${this._adminBaseUrl}/admin/realms/${encodeURIComponent(this._realm)}/geoaware/shared-devices?${params.toString()}`;
+      const response = await this._authFetch(url, "application/json");
+      if (seq !== this._sharedSeq) return;
+      if (!response.ok) {
+        throw new Error(`Failed to load shared devices (${response.status})`);
+      }
+      const data = await response.json();
+      if (Array.isArray(data)) {
+        this._sharedDevices = data;
+        this._sharedTotal = data.length;
+        this._sharedHasMore = false;
+      } else {
+        this._sharedDevices = Array.isArray(data.items) ? data.items : [];
+        this._sharedTotal = typeof data.total === "number" ? data.total : null;
+        this._sharedHasMore = Boolean(data.hasMore);
+        if (!this._sharedMinUsersTouched && typeof data.defaultMinUsers === "number" && data.defaultMinUsers >= 2) {
+          this._sharedMinUsers = data.defaultMinUsers;
+        }
+        this._sharedPersonAttribute = data.personAttribute || null;
+      }
+      this._sharedLoaded = true;
+
+      if (autoExpandSingle && this._sharedDevices.length === 1 && this._sharedDevices[0].deviceId) {
+        const targetId = this._sharedDevices[0].deviceId;
+        this._sharedExpandedIds.add(targetId);
+        this._fetchSharedDeviceUsers(targetId, true);
+      }
+    } catch (err) {
+      if (seq !== this._sharedSeq) return;
+      this._sharedError = err?.message || "Failed to load shared devices.";
+      this._sharedDevices = [];
+      this._sharedTotal = 0;
+      this._sharedHasMore = false;
+    } finally {
+      if (seq === this._sharedSeq) {
+        this._sharedLoading = false;
+        this._render();
+      }
+    }
+  }
+
+  async _fetchSharedDeviceUsers(deviceId, forceReload = false) {
+    if (this._mode !== "realm" || !this._realm || !deviceId) return;
+    if (!forceReload && this._sharedUsersCache.has(deviceId)) return;
+
+    this._sharedUsersCache.set(deviceId, { status: "loading", users: [], error: null });
+    this._render();
+
+    try {
+      const url = `${this._adminBaseUrl}/admin/realms/${encodeURIComponent(this._realm)}/geoaware/shared-devices/${encodeURIComponent(deviceId)}/users`;
+      const response = await this._authFetch(url, "application/json");
+      if (!response.ok) {
+        throw new Error(`Failed to load device users (${response.status})`);
+      }
+      const users = await response.json();
+      this._sharedUsersCache.set(deviceId, {
+        status: "loaded",
+        users: Array.isArray(users) ? users : [],
+        error: null,
+      });
+    } catch (err) {
+      this._sharedUsersCache.set(deviceId, {
+        status: "error",
+        users: [],
+        error: err?.message || "Failed to load users for this device.",
+      });
+    }
+
+    if (this._sharedExpandedIds.has(deviceId)) {
+      this._render();
+    }
+  }
+
+  _toggleSharedExpand(deviceId) {
+    if (!deviceId) return;
+    if (this._sharedExpandedIds.has(deviceId)) {
+      this._sharedExpandedIds.delete(deviceId);
+      this._render();
+      return;
+    }
+    this._sharedExpandedIds.add(deviceId);
+    if (!this._sharedUsersCache.has(deviceId)) {
+      this._fetchSharedDeviceUsers(deviceId);
+    } else {
+      this._render();
+    }
+  }
+
+  _viewLoginsForDevice(deviceId) {
+    if (!deviceId) return;
+    if (this._mode === "realm") {
+      this._activeTab = "logins";
+    }
+    const nextFilters = this._emptyFilters();
+    nextFilters.deviceId = String(deviceId);
+    this._filters = nextFilters;
+    this._draftFilters = { ...nextFilters };
+    this._first = 0;
+    this._dropdownOpen = false;
+    this._expandedIds.clear();
+    this._fetchLogins();
+  }
+
+  _setSharedScope(scope) {
+    if (this._sharedScope === scope) return;
+    this._sharedScope = scope;
+    this._sharedFirst = 0;
+    this._sharedExpandedIds.clear();
+    this._fetchSharedDevices();
+  }
+
+  _applySharedSearch(e) {
+    if (e) e.preventDefault();
+    this._sharedSearch = (this._sharedDraftSearch || "").trim();
+    this._sharedFirst = 0;
+    this._sharedExpandedIds.clear();
+    this._fetchSharedDevices();
+  }
+
+  _clearSharedFilters() {
+    this._sharedDeviceId = "";
+    this._sharedSearch = "";
+    this._sharedDraftSearch = "";
+    this._sharedScope = "all";
+    this._sharedFirst = 0;
+    this._sharedExpandedIds.clear();
+    this._fetchSharedDevices();
+  }
+
+  _setSharedPage(newFirst) {
+    this._sharedFirst = Math.max(0, newFirst);
+    this._sharedExpandedIds.clear();
+    this._fetchSharedDevices();
+  }
+
+  _setSharedPageSize(newMax) {
+    this._max = newMax;
+    writeStoredPageSize(newMax);
+    this._first = 0;
+    this._sharedFirst = 0;
+    this._expandedIds.clear();
+    this._sharedExpandedIds.clear();
+    this._fetchSharedDevices();
   }
 
   async _fetchSummary() {
@@ -1204,6 +1651,15 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
     return this._buildHashHref(`/${encodeURIComponent(this._realm)}/users/${encodeURIComponent(userId)}/geoaware`);
   }
 
+  _buildRealmSharedDeviceHref(deviceId) {
+    const params = new URLSearchParams();
+    params.set("tab", "shared-devices");
+    if (deviceId) {
+      params.set("deviceId", deviceId);
+    }
+    return this._buildHashHref(`/${encodeURIComponent(this._realm)}/page-section/geoaware?${params.toString()}`);
+  }
+
   _renderKeycloakEventsSection(item) {
     const targetUserId = this._mode === "user" ? this._userId : item.userId;
     const entry = this._eventsCache.get(item.id);
@@ -1348,7 +1804,47 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
             title: "Filter privacy relay logins",
             onClick: () => this._setQuickFilter("riskFlag", "RELAY"),
           }, `${s.relayCount} Relay`)
+        : null,
+      s.sharedDeviceCount > 0
+        ? h("button", {
+            type: "button",
+            className: "ga-badge ga-badge-shared",
+            style: "cursor: pointer;",
+            title: "Filter logins from shared browsers",
+            onClick: () => this._setQuickFilter("riskFlag", "SHARED_DEVICE"),
+          }, `${s.sharedDeviceCount} Shared device`)
         : null
+    );
+  }
+
+  _renderRealmTabs() {
+    if (this._mode !== "realm") return null;
+    const isLogins = this._activeTab !== "shared-devices";
+    const isShared = this._activeTab === "shared-devices";
+
+    return h("div", { className: "ga-tabs-wrap" },
+      h("div", { className: "ga-tabs", role: "region", "aria-label": "GeoAware views" },
+        h("ul", { className: "ga-tabs-list", role: "tablist" },
+          h("li", { className: `ga-tabs-item${isLogins ? " ga-tab-current" : ""}`, role: "presentation" },
+            h("button", {
+              type: "button",
+              role: "tab",
+              className: "ga-tabs-link",
+              "aria-selected": String(isLogins),
+              onClick: () => this._switchTab("logins"),
+            }, "Logins")
+          ),
+          h("li", { className: `ga-tabs-item${isShared ? " ga-tab-current" : ""}`, role: "presentation" },
+            h("button", {
+              type: "button",
+              role: "tab",
+              className: "ga-tabs-link",
+              "aria-selected": String(isShared),
+              onClick: () => this._switchTab("shared-devices"),
+            }, "Shared devices")
+          )
+        )
+      )
     );
   }
 
@@ -1358,6 +1854,7 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
     const isNonAt = this._filters.excludeCountryCode.toUpperCase() === "AT";
     const isVpn = this._filters.riskFlag === "VPN";
     const isHosting = this._filters.riskFlag === "HOSTING";
+    const isShared = this._filters.riskFlag === "SHARED_DEVICE";
     const isAnyRisk = this._filters.riskFlag === "ANY";
 
     return h("div", { className: "ga-quick-bar" },
@@ -1389,9 +1886,554 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
       }, "Hosting / VPS"),
       h("button", {
         type: "button",
+        className: `ga-quick-pill${isShared ? " ga-active-shared" : ""}`,
+        title: "Filter logins from browsers shared by multiple distinct people",
+        onClick: () => this._setQuickFilter("riskFlag", "SHARED_DEVICE"),
+      }, "Shared device"),
+      h("button", {
+        type: "button",
         className: `ga-quick-pill${isAnyRisk ? " ga-active" : ""}`,
+        title: "Impossible travel, VPN, Hosting / VPS, or Relay",
         onClick: () => this._setQuickFilter("riskFlag", "ANY"),
       }, "Any risk flag")
+    );
+  }
+
+  _renderSharedPagination() {
+    const hasExactTotal = typeof this._sharedTotal === "number";
+    const count = this._sharedDevices.length;
+    const start = count === 0 ? 0 : this._sharedFirst + 1;
+    const end = count === 0 ? 0 : this._sharedFirst + count;
+    const hasPrev = this._sharedFirst > 0;
+    const hasNext = hasExactTotal ? (this._sharedFirst + this._max < this._sharedTotal) : this._sharedHasMore;
+    const lastPageFirst = hasExactTotal && this._sharedTotal > 0
+      ? Math.floor((this._sharedTotal - 1) / this._max) * this._max
+      : 0;
+    const rangeLabel = hasExactTotal
+      ? `${start} - ${Math.min(this._sharedFirst + this._max, this._sharedTotal)} of ${this._sharedTotal}`
+      : (count === 0 ? "0 devices" : `${start} - ${end}${hasNext ? "+" : ""}`);
+
+    return h("div", { className: "ga-pagination" },
+      h("span", {}, rangeLabel),
+      h("select", {
+        className: "ga-select",
+        "aria-label": "Shared devices per page",
+        onChange: (e) => this._setSharedPageSize(Number(e.target.value)),
+      }, ...(PAGE_SIZE_OPTIONS.includes(this._max)
+        ? PAGE_SIZE_OPTIONS
+        : [...PAGE_SIZE_OPTIONS, this._max].sort((a, b) => a - b)
+      ).map((size) => {
+        const opt = h("option", { value: String(size) }, `${size} / page`);
+        if (size === this._max) opt.selected = true;
+        return opt;
+      })),
+      h("button", {
+        type: "button",
+        className: "pf-v5-c-button pf-m-plain",
+        title: "First page",
+        "aria-label": "First page",
+        disabled: !hasPrev || this._sharedLoading,
+        onClick: () => this._setSharedPage(0),
+      }, "«"),
+      h("button", {
+        type: "button",
+        className: "pf-v5-c-button pf-m-plain",
+        title: "Previous page",
+        "aria-label": "Previous page",
+        disabled: !hasPrev || this._sharedLoading,
+        onClick: () => this._setSharedPage(this._sharedFirst - this._max),
+      }, "‹"),
+      h("button", {
+        type: "button",
+        className: "pf-v5-c-button pf-m-plain",
+        title: "Next page",
+        "aria-label": "Next page",
+        disabled: !hasNext || this._sharedLoading,
+        onClick: () => this._setSharedPage(this._sharedFirst + this._max),
+      }, "›"),
+      hasExactTotal
+        ? h("button", {
+            type: "button",
+            className: "pf-v5-c-button pf-m-plain",
+            title: "Last page",
+            "aria-label": "Last page",
+            disabled: !hasNext || this._sharedLoading,
+            onClick: () => this._setSharedPage(lastPageFirst),
+          }, "»")
+        : null
+    );
+  }
+
+  _renderSharedDeviceUsersDetail(dev) {
+    const entry = this._sharedUsersCache.get(dev.deviceId);
+    const header = h("div", { className: "ga-shared-users-header" },
+      h("div", {},
+        h("strong", {}, "Accounts on browser "),
+        h("span", { className: "ga-mono" }, dev.deviceId),
+        this._sharedPersonAttribute
+          ? h("span", { className: "ga-muted", style: "margin-left: 0.5rem;" },
+              `(deduplicated by ${this._sharedPersonAttribute})`)
+          : null
+      ),
+      h("div", { style: "display: inline-flex; gap: 0.5rem; align-items: center;" },
+        h("button", {
+          type: "button",
+          className: "pf-v5-c-button pf-m-secondary pf-m-small",
+          onClick: () => this._fetchSharedDeviceUsers(dev.deviceId, true),
+        }, "Refresh users"),
+        h("button", {
+          type: "button",
+          className: "pf-v5-c-button pf-m-primary pf-m-small",
+          onClick: () => this._viewLoginsForDevice(dev.deviceId),
+        }, "View all logins →")
+      )
+    );
+
+    if (!entry || entry.status === "loading") {
+      return h("div", { className: "ga-shared-users-box" },
+        header,
+        h("div", { className: "ga-muted" }, "Loading accounts for this browser…")
+      );
+    }
+    if (entry.status === "error") {
+      return h("div", { className: "ga-shared-users-box" },
+        header,
+        h("div", { className: "pf-v5-c-alert pf-m-danger pf-m-inline", role: "alert" },
+          h("div", { className: "pf-v5-c-alert__title" }, entry.error)
+        )
+      );
+    }
+    if (entry.users.length === 0) {
+      return h("div", { className: "ga-shared-users-box" },
+        header,
+        h("div", { className: "ga-muted" }, "No accounts found for this browser in this realm.")
+      );
+    }
+
+    const showPersonCol = entry.users.some((u) => Boolean(u.personId));
+    const personCounts = new Map();
+    for (const u of entry.users) {
+      if (u.personId && !u.ignored) {
+        personCounts.set(u.personId, (personCounts.get(u.personId) || 0) + 1);
+      }
+    }
+
+    const userRows = entry.users.map((u) => {
+      const firstSeenText = u.firstSeen ? DATE_FORMATTER.format(new Date(u.firstSeen)) : "—";
+      const lastSeenText = u.lastSeen ? DATE_FORMATTER.format(new Date(u.lastSeen)) : "—";
+      const countryText = u.lastCountry && u.lastCountryCode
+        ? `${u.lastCountry} (${u.lastCountryCode})`
+        : (u.lastCountry || u.lastCountryCode || (isPrivateIpAddress(u.lastIpAddress) ? "Private" : "—"));
+      const flagBadges = (Array.isArray(u.riskFlagNames) ? u.riskFlagNames : [])
+        .map((fn) => formatRiskBadge(fn, false))
+        .filter(Boolean);
+      if (u.emailSentCount > 0) {
+        flagBadges.push(h("span", {
+          className: "ga-badge ga-badge-warning",
+          title: `${u.emailSentCount} alert email(s) sent on this device`,
+        }, `${u.emailSentCount} email${u.emailSentCount === 1 ? "" : "s"}`));
+      }
+
+      return h("tr", { className: "pf-v5-c-table__tr", style: u.ignored ? "opacity: 0.72;" : null },
+        h("td", { className: "pf-v5-c-table__td" },
+          h("a", {
+            href: this._buildUserGeoAwareHref(u.userId),
+            className: "ga-user-link",
+            title: `Open ${u.username || u.userId}'s GeoAware tab`,
+          }, u.username || u.userId),
+          u.ignored
+            ? h("span", {
+                className: "ga-badge ga-badge-ignored",
+                style: "margin-left: 0.4rem;",
+                title: "Excluded from shared-device counting by ignored federation or attribute policy",
+              }, "Ignored")
+            : null
+        ),
+        h("td", { className: "pf-v5-c-table__td" }, u.federationName || "—"),
+        showPersonCol
+          ? h("td", { className: "pf-v5-c-table__td ga-mono" },
+              u.personId
+                ? h("span", {},
+                    u.personId,
+                    (personCounts.get(u.personId) || 0) > 1
+                      ? h("span", {
+                          className: "ga-muted",
+                          style: "margin-left: 0.35rem; font-family: inherit;",
+                          title: "Multiple accounts on this browser belong to the same person",
+                        }, "(same person)")
+                      : null
+                  )
+                : h("span", { className: "ga-muted" }, "—")
+            )
+          : null,
+        h("td", { className: "pf-v5-c-table__td" }, String(u.loginCount)),
+        h("td", { className: "pf-v5-c-table__td" }, firstSeenText),
+        h("td", { className: "pf-v5-c-table__td" }, lastSeenText),
+        h("td", { className: "pf-v5-c-table__td" },
+          h("span", { className: "ga-mono" }, u.lastIpAddress || "—"),
+          countryText !== "—" ? h("span", { className: "ga-muted" }, ` · ${countryText}`) : null
+        ),
+        h("td", { className: "pf-v5-c-table__td" },
+          flagBadges.length > 0
+            ? h("span", { className: "ga-badges", style: "margin-left: 0;" }, ...flagBadges)
+            : h("span", { className: "ga-muted" }, "None")
+        )
+      );
+    });
+
+    return h("div", { className: "ga-shared-users-box" },
+      header,
+      h("div", { className: "ga-shared-table-wrap" },
+        h("table", { className: "pf-v5-c-table pf-m-grid-md pf-m-compact", role: "grid", "aria-label": "Users on shared browser" },
+          h("thead", { className: "pf-v5-c-table__thead" },
+            h("tr", { className: "pf-v5-c-table__tr" },
+              h("th", { className: "pf-v5-c-table__th", scope: "col" }, "User"),
+              h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Federation"),
+              showPersonCol ? h("th", { className: "pf-v5-c-table__th", scope: "col" }, this._sharedPersonAttribute || "Person ID") : null,
+              h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Logins"),
+              h("th", { className: "pf-v5-c-table__th", scope: "col" }, "First seen"),
+              h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Last seen"),
+              h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Last IP / Country"),
+              h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Flags & Alerts")
+            )
+          ),
+          h("tbody", { className: "pf-v5-c-table__tbody" }, ...userRows)
+        )
+      )
+    );
+  }
+
+  _renderSharedDevicesTab() {
+    const personUnit = this._sharedPersonAttribute ? "people" : "users";
+    const personUnitSingular = this._sharedPersonAttribute ? "person" : "user";
+
+    const scopeBar = h("div", { className: "ga-quick-bar" },
+      h("span", { className: "ga-muted" }, "Network scope:"),
+      h("button", {
+        type: "button",
+        className: `ga-quick-pill${this._sharedScope === "all" ? " ga-active" : ""}`,
+        onClick: () => this._setSharedScope("all"),
+      }, "All"),
+      h("button", {
+        type: "button",
+        className: `ga-quick-pill${this._sharedScope === "campus" ? " ga-active" : ""}`,
+        title: "Last seen on trusted campus, private, or institutional VPN networks",
+        onClick: () => this._setSharedScope("campus"),
+      }, "On-campus / VPN"),
+      h("button", {
+        type: "button",
+        className: `ga-quick-pill${this._sharedScope === "external" ? " ga-active-warning" : ""}`,
+        title: "Last seen on external (non-campus, non-VPN) networks",
+        onClick: () => this._setSharedScope("external"),
+      }, "External")
+    );
+
+    const minUserSelect = h("select", {
+      className: "ga-select",
+      "aria-label": `Minimum distinct ${personUnit}`,
+      disabled: this._sharedLoading || Boolean(this._sharedDeviceId),
+      onChange: (e) => {
+        this._sharedMinUsers = Number(e.target.value) || 2;
+        this._sharedMinUsersTouched = true;
+        this._sharedFirst = 0;
+        this._sharedExpandedIds.clear();
+        this._fetchSharedDevices();
+      },
+    }, ...[2, 3, 5, 10].map((n) => {
+      const opt = h("option", { value: String(n) }, `≥ ${n} ${personUnit}`);
+      if (this._sharedMinUsers === n) opt.selected = true;
+      return opt;
+    }));
+
+    const sortSelect = h("select", {
+      className: "ga-select",
+      "aria-label": "Sort shared devices",
+      disabled: this._sharedLoading,
+      onChange: (e) => {
+        this._sharedSort = e.target.value || "users";
+        this._sharedFirst = 0;
+        this._sharedExpandedIds.clear();
+        this._fetchSharedDevices();
+      },
+    }, ...[
+      ["users", `Sort: Most ${personUnit}`],
+      ["lastSeen", "Sort: Last seen"],
+      ["logins", "Sort: Most logins"],
+    ].map(([val, label]) => {
+      const opt = h("option", { value: val }, label);
+      if (this._sharedSort === val) opt.selected = true;
+      return opt;
+    }));
+
+    const searchForm = h("form", {
+      className: "ga-shared-search-form",
+      onSubmit: (e) => this._applySharedSearch(e),
+    },
+      h("input", {
+        type: "text",
+        className: "ga-shared-search-input",
+        placeholder: "Search user, IP, ASN, or device ID",
+        value: this._sharedDraftSearch,
+        onInput: (e) => { this._sharedDraftSearch = e.target.value; },
+      }),
+      h("button", {
+        type: "submit",
+        className: "pf-v5-c-button pf-m-secondary",
+        disabled: this._sharedLoading,
+      }, "Search")
+    );
+
+    const toolbar = h("div", { className: "ga-toolbar-row" },
+      h("div", { className: "ga-toolbar-left" },
+        searchForm,
+        minUserSelect,
+        sortSelect,
+        h("button", {
+          type: "button",
+          className: "pf-v5-c-button pf-m-secondary",
+          disabled: this._sharedLoading,
+          onClick: () => {
+            this._sharedUsersCache.clear();
+            this._fetchSharedDevices();
+          },
+        }, "Refresh")
+      ),
+      h("div", { className: "ga-toolbar-right" }, this._renderSharedPagination())
+    );
+
+    const activeSharedChips = [];
+    if (this._sharedDeviceId) {
+      activeSharedChips.push(["Device ID", this._sharedDeviceId, () => {
+        this._sharedDeviceId = "";
+        this._sharedFirst = 0;
+        this._sharedExpandedIds.clear();
+        this._fetchSharedDevices();
+      }]);
+    }
+    if (this._sharedScope !== "all") {
+      activeSharedChips.push(["Scope", this._sharedScope === "campus" ? "On-campus / VPN" : "External", () => {
+        this._setSharedScope("all");
+      }]);
+    }
+    if (this._sharedSearch) {
+      activeSharedChips.push(["Search", this._sharedSearch, () => {
+        this._sharedSearch = "";
+        this._sharedDraftSearch = "";
+        this._sharedFirst = 0;
+        this._fetchSharedDevices();
+      }]);
+    }
+
+    const chipsRow = activeSharedChips.length > 0
+      ? h("div", { className: "ga-chips-row" },
+          ...activeSharedChips.map(([label, val, onRemove]) =>
+            h("div", { className: "pf-v5-c-chip-group pf-m-category" },
+              h("div", { className: "pf-v5-c-chip-group__main" },
+                h("span", { className: "pf-v5-c-chip-group__label" }, label),
+                h("ul", { className: "pf-v5-c-chip-group__list", role: "list" },
+                  h("li", { className: "pf-v5-c-chip-group__list-item" },
+                    h("div", { className: "pf-v5-c-chip" },
+                      h("span", { className: "pf-v5-c-chip__text" }, val),
+                      h("span", { className: "pf-v5-c-chip__actions" },
+                        h("button", {
+                          type: "button",
+                          className: "pf-v5-c-button pf-m-plain",
+                          "aria-label": `Remove ${label}`,
+                          onClick: onRemove,
+                        }, "×")
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          ),
+          h("button", {
+            type: "button",
+            className: "pf-v5-c-button pf-m-link",
+            onClick: () => this._clearSharedFilters(),
+          }, "Clear all filters")
+        )
+      : null;
+
+    let content;
+    if (this._sharedLoading) {
+      content = h("div", { className: "ga-center" },
+        h("span", { className: "pf-v5-c-spinner pf-m-lg", role: "progressbar", "aria-label": "Loading shared devices" },
+          h("span", { className: "pf-v5-c-spinner__clipper" }),
+          h("span", { className: "pf-v5-c-spinner__lead-ball" }),
+          h("span", { className: "pf-v5-c-spinner__tail-ball" })
+        )
+      );
+    } else if (this._sharedError) {
+      content = h("div", { className: "pf-v5-u-p-md" },
+        h("div", { className: "pf-v5-c-alert pf-m-danger pf-m-inline", role: "alert" },
+          h("h4", { className: "pf-v5-c-alert__title" }, "Could not load shared devices"),
+          h("div", { className: "pf-v5-c-alert__description" }, this._sharedError)
+        )
+      );
+    } else if (this._sharedDevices.length === 0) {
+      const hasSharedFilters = activeSharedChips.length > 0;
+      content = h("div", { className: "pf-v5-c-empty-state pf-m-sm" },
+        h("div", { className: "pf-v5-c-empty-state__content" },
+          h("h2", { className: "pf-v5-c-title pf-m-lg" }, "No matching shared devices"),
+          h("div", { className: "pf-v5-c-empty-state__body" },
+            hasSharedFilters
+              ? "Try adjusting or clearing your shared-device filters."
+              : `No browsers found with at least ${this._sharedMinUsers} distinct ${personUnit}.`
+          ),
+          h("div", { className: "pf-v5-c-empty-state__footer" },
+            h("button", {
+              type: "button",
+              className: "pf-v5-c-button pf-m-primary",
+              onClick: () => (hasSharedFilters ? this._clearSharedFilters() : this._fetchSharedDevices()),
+            }, hasSharedFilters ? "Clear all filters" : "Refresh")
+          )
+        )
+      );
+    } else {
+      const thead = h("thead", { className: "pf-v5-c-table__thead" },
+        h("tr", { className: "pf-v5-c-table__tr" },
+          h("th", { className: "pf-v5-c-table__th", scope: "col", style: "width: 40px;" }),
+          h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Device ID"),
+          h("th", { className: "pf-v5-c-table__th", scope: "col" }, this._sharedPersonAttribute ? "People" : "Users"),
+          h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Accounts preview"),
+          h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Logins"),
+          h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Last seen"),
+          h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Last IP & Scope"),
+          h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Location / Network"),
+          h("th", { className: "pf-v5-c-table__th", scope: "col" }, "Last Device"),
+          h("th", { className: "pf-v5-c-table__th", scope: "col" }, "")
+        )
+      );
+
+      const tbodies = this._sharedDevices.map((dev) => {
+        const expanded = this._sharedExpandedIds.has(dev.deviceId);
+        const lastSeenText = dev.lastSeen ? DATE_FORMATTER.format(new Date(dev.lastSeen)) : "—";
+        const countryText = dev.lastCountry && dev.lastCountryCode
+          ? `${dev.lastCountry} (${dev.lastCountryCode})`
+          : (dev.lastCountry || dev.lastCountryCode || (isPrivateIpAddress(dev.lastIpAddress) ? "Private" : "—"));
+        const netText = dev.lastAsName && dev.lastAsn
+          ? `${dev.lastAsName} (${dev.lastAsn})`
+          : (dev.lastAsName || dev.lastAsn || "—");
+        const deviceText = dev.lastDeviceBrowser && dev.lastDeviceOs
+          ? `${dev.lastDeviceBrowser} @ ${dev.lastDeviceOs}`
+          : (dev.lastDeviceBrowser || dev.lastDeviceOs || "—");
+        const preview = Array.isArray(dev.previewUsers) ? dev.previewUsers : [];
+        const remaining = Math.max(0, (dev.distinctUserCount || 0) - preview.length);
+        const scopeBadge = dev.onCampus
+          ? h("span", {
+              className: "ga-badge ga-badge-campus",
+              style: "margin-left: 0.4rem;",
+              title: dev.trustedVpn ? "Institutional VPN network" : "Trusted campus or private network",
+            }, dev.trustedVpn ? "UniVPN" : "Campus")
+          : h("span", {
+              className: "ga-badge ga-badge-external",
+              style: "margin-left: 0.4rem;",
+              title: "External (non-campus, non-VPN) IP address",
+            }, "External");
+
+        const summaryRow = h("tr", { className: "pf-v5-c-table__tr" },
+          h("td", { className: "pf-v5-c-table__td pf-v5-c-table__toggle" },
+            h("button", {
+              type: "button",
+              className: "ga-expand-btn",
+              "aria-expanded": String(expanded),
+              "aria-label": expanded ? "Collapse users" : "Expand users",
+              onClick: () => this._toggleSharedExpand(dev.deviceId),
+            }, expanded ? "▾" : "▸")
+          ),
+          h("td", { className: "pf-v5-c-table__td ga-mono" },
+            h("button", {
+              type: "button",
+              className: "ga-pivot-btn ga-mono",
+              title: `Expand accounts on browser ${dev.deviceId}`,
+              onClick: () => this._toggleSharedExpand(dev.deviceId),
+            }, dev.deviceId || "—")
+          ),
+          h("td", { className: "pf-v5-c-table__td" },
+            h("span", {
+              className: "ga-badge ga-badge-shared",
+              style: "cursor: pointer;",
+              title: "Click to expand all accounts on this browser",
+              onClick: () => this._toggleSharedExpand(dev.deviceId),
+            }, `${dev.distinctUserCount} ${dev.distinctUserCount === 1 ? personUnitSingular : personUnit}`),
+            dev.distinctAccountCount && dev.distinctAccountCount > dev.distinctUserCount
+              ? h("div", { className: "ga-muted", style: "font-size: 0.78rem; margin-top: 0.15rem;" },
+                  `${dev.distinctAccountCount} accounts`)
+              : null
+          ),
+          h("td", { className: "pf-v5-c-table__td" },
+            preview.length > 0
+              ? h("div", { className: "ga-preview-users" },
+                  ...preview.map((u, idx) =>
+                    h("span", {},
+                      h("a", {
+                        href: this._buildUserGeoAwareHref(u.userId),
+                        className: "ga-user-link",
+                        title: `Open ${u.username || u.userId}'s GeoAware tab`,
+                      }, u.username || u.userId),
+                      u.accountCount > 1
+                        ? h("span", { className: "ga-muted", title: `${u.accountCount} accounts for this person` }, ` (×${u.accountCount})`)
+                        : null,
+                      idx < preview.length - 1 ? ", " : ""
+                    )
+                  ),
+                  remaining > 0
+                    ? h("button", {
+                        type: "button",
+                        className: "ga-preview-more-btn",
+                        onClick: () => this._toggleSharedExpand(dev.deviceId),
+                      }, `+${remaining} more`)
+                    : null
+                )
+              : h("span", { className: "ga-muted" }, "—")
+          ),
+          h("td", { className: "pf-v5-c-table__td" }, String(dev.loginCount)),
+          h("td", { className: "pf-v5-c-table__td" }, lastSeenText),
+          h("td", { className: "pf-v5-c-table__td" },
+            h("span", { className: "ga-mono" }, dev.lastIpAddress || "—"),
+            dev.lastIpAddress ? scopeBadge : null
+          ),
+          h("td", { className: "pf-v5-c-table__td" }, `${countryText} · ${netText}`),
+          h("td", { className: "pf-v5-c-table__td" }, deviceText),
+          h("td", { className: "pf-v5-c-table__td" },
+            h("button", {
+              type: "button",
+              className: "pf-v5-c-button pf-m-secondary pf-m-small",
+              onClick: () => this._viewLoginsForDevice(dev.deviceId),
+            }, "View logins")
+          )
+        );
+
+        const rows = [summaryRow];
+        if (expanded) {
+          rows.push(
+            h("tr", { className: "pf-v5-c-table__tr pf-v5-c-table__expandable-row pf-m-expanded" },
+              h("td", { className: "pf-v5-c-table__td", colspan: "10" },
+                this._renderSharedDeviceUsersDetail(dev)
+              )
+            )
+          );
+        }
+        return h("tbody", { className: `pf-v5-c-table__tbody${expanded ? " pf-m-expanded" : ""}` }, ...rows);
+      });
+
+      content = h("table", {
+        className: "pf-v5-c-table pf-m-grid-md pf-m-compact",
+        role: "grid",
+        "aria-label": "Shared browsers",
+      }, thead, ...tbodies);
+    }
+
+    return h("div", {},
+      scopeBar,
+      toolbar,
+      chipsRow,
+      content,
+      this._sharedDevices.length > 0
+        ? h("div", { className: "ga-pagination-bottom" }, this._renderSharedPagination())
+        : null
     );
   }
 
@@ -1624,6 +2666,7 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
           ["VPN", "VPN"],
           ["HOSTING", "Hosting / VPS"],
           ["RELAY", "Privacy relay"],
+          ["SHARED_DEVICE", "Shared device"],
         ].map(([val, label]) => {
           const opt = h("option", { value: val }, label);
           if (this._draftFilters.riskFlag === val) opt.selected = true;
@@ -1798,7 +2841,7 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
 
       const badges = [];
       for (const flagName of riskNames) {
-        const badge = formatRiskBadge(flagName);
+        const badge = formatRiskBadge(flagName, false);
         if (badge) badges.push(badge);
       }
       if (emailSent) {
@@ -1807,6 +2850,7 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
           title: "Unknown-location warning email was sent for this login",
         }, "Email sent"));
       }
+      const isSharedRow = Boolean(item.sharedDevice || riskNames.includes("SHARED_DEVICE"));
 
       const userCell = this._mode === "realm"
         ? h("td", { className: "pf-v5-c-table__td", "data-label": "User" },
@@ -1876,7 +2920,18 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
         h("td", { className: "pf-v5-c-table__td", "data-label": "Provider" }, providerNode),
         h("td", { className: "pf-v5-c-table__td", "data-label": "Device" },
           this._formatDevice(item),
-          isStudo ? h("span", { className: "ga-badge", style: "margin-left: 0.4rem;" }, "Studo App") : null
+          isStudo ? h("span", { className: "ga-badge", style: "margin-left: 0.4rem;" }, "Studo App") : null,
+          isSharedRow && item.deviceId
+            ? h("button", {
+                type: "button",
+                className: "ga-badge ga-badge-shared",
+                style: "margin-left: 0.4rem;",
+                title: item.deviceUserCount != null
+                  ? `Shared browser (${item.deviceUserCount} distinct people/users in this realm) — open in Shared devices tab`
+                  : "Shared browser — open in Shared devices tab",
+                onClick: () => this._jumpToSharedDevice(item.deviceId),
+              }, item.deviceUserCount != null ? `Shared (${item.deviceUserCount})` : "Shared")
+            : null
         )
       );
 
@@ -1916,7 +2971,7 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
 
         const riskDetailNode = riskNames.length > 0
           ? h("span", { className: "ga-badges", style: "margin-left: 0;" },
-              ...riskNames.map(formatRiskBadge).filter(Boolean))
+              ...riskNames.map((fn) => formatRiskBadge(fn, true)).filter(Boolean))
           : "None";
 
         const federationDetailNode = this._mode === "realm" && item.federationName
@@ -1931,12 +2986,26 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
           : null;
 
         const deviceDetailNode = item.deviceId
-          ? h("button", {
-              type: "button",
-              className: "ga-pivot-btn ga-mono",
-              title: `Filter all logins from browser ${item.deviceId}`,
-              onClick: () => this._pivotFilter("deviceId", item.deviceId),
-            }, item.deviceId)
+          ? h("span", {},
+              h("button", {
+                type: "button",
+                className: "ga-pivot-btn ga-mono",
+                title: `Filter logins from browser ${item.deviceId}`,
+                onClick: () => this._viewLoginsForDevice(item.deviceId),
+              }, item.deviceId),
+              isSharedRow
+                ? h("button", {
+                    type: "button",
+                    className: "ga-badge ga-badge-shared",
+                    style: "margin-left: 0.5rem;",
+                    title: "Open in Shared devices tab to inspect all users on this browser",
+                    onClick: () => this._jumpToSharedDevice(item.deviceId),
+                  }, item.deviceUserCount != null ? `Shared (${item.deviceUserCount}) →` : "Shared →")
+                : (item.deviceUserCount != null
+                    ? h("span", { className: "ga-muted", style: "margin-left: 0.5rem;" },
+                        `(${item.deviceUserCount} ${item.deviceUserCount === 1 ? "person" : "people"})`)
+                    : null)
+            )
           : "—";
 
         const detailRow = h("tr", { className: "pf-v5-c-table__tr pf-v5-c-table__expandable-row pf-m-expanded" },
@@ -2003,8 +3072,18 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
 
   _render() {
     this.textContent = "";
+    if (this._mode === "realm" && this._activeTab === "shared-devices") {
+      const root = h("div", { className: "ga-root" },
+        this._renderRealmTabs(),
+        this._renderSharedDevicesTab()
+      );
+      this.appendChild(root);
+      return;
+    }
+
     const hasFilters = this._activeFilterEntries().length > 0;
     const root = h("div", { className: "ga-root" },
+      this._renderRealmTabs(),
       this._renderSummaryBar(),
       this._renderQuickTriageBar(),
       h("div", { className: "ga-toolbar-row" },
@@ -2083,10 +3162,15 @@ function parseActiveGeoAwareRoute() {
 
   const realmMatch = hash.match(REALM_PAGE_ROUTE_REGEX) || path.match(REALM_PAGE_ROUTE_REGEX);
   if (realmMatch) {
+    const queryIdx = hash.indexOf("?");
+    const rawQuery = queryIdx >= 0 ? hash.slice(queryIdx + 1) : (window.location.search || "").replace(/^\?/, "");
+    const qs = new URLSearchParams(rawQuery);
     return {
       mode: "realm",
       realm: decodeURIComponent(realmMatch[1]),
       userId: "",
+      tab: qs.get("tab") || "",
+      deviceId: qs.get("deviceId") || "",
     };
   }
 
@@ -2216,6 +3300,8 @@ function syncMount() {
       realm: route.realm,
       adminBaseUrl: ADMIN_BASE_URL,
       getAccessToken: defaultGetAccessToken,
+      tab: route.tab,
+      deviceId: route.deviceId,
     });
   }
 }

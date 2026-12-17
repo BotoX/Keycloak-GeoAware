@@ -9,7 +9,8 @@ Streamlined Keycloak extension targeting **Keycloak 26.8.x**, **MariaDB 10.11+**
   - Detects physically impossible country jumps (`IMPOSSIBLE_TRAVEL`) using conservative minimum border-to-border country distances and a commercial-jet speed limit (`900 km/h`, `500 km` min distance, `24h` max lookback, 50-login lookback depth), combined with historical familiarity (suppresses regional roaming SIMs `< 3000 km` with clean >24h country history, and suppresses intercontinental `≥ 3000 km` jumps only when both the device **and** the exact non-hosting, non-VPN ASN have clean >24h history in that country) and same-device vs. different-device awareness (relaxes unfamiliar regional `< 1500 km` hops on the exact same browser/User-Agent). Physical campus networks (`trusted-cidrs` / `trusted-asns`) remain valid physical location anchors while institutional VPN pools (`trusted-vpn-cidrs`), privacy relays, residential ignored target countries (default `AT`), and commercial VPNs (tagged `VPN` separately) are excluded. Hosting/VPS/datacenter jumps are never suppressed by familiarity, User-Agent match, or ignored target countries.
 - **Stateless Browser-Continuity Cookie (`GEOAWARE_DEVICE`)**:
   - Issues a single anonymous, 128-bit random browser ID signed with Keycloak's internal realm key (`HttpOnly`, `Secure`, `SameSite=None` on HTTPS / `Lax` on HTTP, default 90-day sliding TTL; completely decoupled from MFA bypass).
-  - Replaces frozen User-Agent collisions with cryptographic browser matching in impossible-travel detection, survives browser auto-updates, automatically detects shared/kiosk PCs (default `>= 3` distinct users on one cookie), and powers `geoaware-condition-unknown-device` plus clickable Device ID filtering in the Admin Console.
+  - Replaces frozen User-Agent collisions with cryptographic browser matching in impossible-travel detection, survives browser auto-updates, and powers `geoaware-condition-unknown-device`.
+  - Automatically detects shared/kiosk browsers (default `>= 2` distinct people on one cookie), tags logins with the `SHARED_DEVICE` bit in `RISK_FLAGS` (backfilling earlier rows once a browser crosses the threshold), supports person deduplication via a configurable user attribute (e.g. `UGOPersonId` so student + employee accounts of the same person count as 1), and supports excluding functional federations (mailboxes, service accounts, rooms, `local`) or per-user boolean attributes.
 - **Minimized, normalized database schema**:
   - `geoaware_login` (`BIGINT UNSIGNED` PK, `USER_ID` FK with `ON DELETE CASCADE`, `TIMESTAMP`, `IP_ADDRESS`, `COUNTRY_CODE CHAR(2)`, `ASN` FK, `USER_AGENT_ID` FK, `EMAIL_SENT`, `RISK_FLAGS SMALLINT UNSIGNED` bitmask, `DEVICE_ID BINARY(16)` nullable)
   - `geoaware_user_agent` (deduplicated raw `User-Agent` up to 512 chars via SHA-256 `UA_HASH` + parsed device metadata)
@@ -23,8 +24,10 @@ Streamlined Keycloak extension targeting **Keycloak 26.8.x**, **MariaDB 10.11+**
   - `geoaware-condition-impossible-travel` (Step-up MFA conditional authenticator for impossible travel, with optional triggers on commercial VPN or hosting/VPS networks)
   - `geoaware-condition-country` (Step-up MFA conditional authenticator matching logins outside a configurable allowed-country list, e.g. `AT,DE,CH,SI,IT,HU,SK,CZ`)
 - **Admin Console UI (`GeoAware` User Tab + Realm-Wide Page)**:
-  - **User Tab** (`Users → <user> → GeoAware` via `UiTabProviderFactory`): Summary strip (total logins, clickable countries, alert emails, risk counts), one-click triage filters (`Impossible travel`, `Email sent`, `Non-AT`, `VPN`, `Hosting`, `Any risk flag`), clickable IP/Country/ASN pivots, external `ipinfo.io` / `bgp.he.net` links, on-demand matching Keycloak `LOGIN` event lookup, page-size sync with Keycloak's `localStorage["pageSize"]`, and full **Export CSV**.
-  - **Realm-Wide Page** (`Configure → GeoAware` via `UiPageProviderFactory`): Cross-user search by username/UUID, User Federation / LDAP source (including local non-federated accounts), IP, country, ASN, risk flags, and alert emails, click-through to each user's GeoAware tab, and realm-wide **Export CSV**.
+  - **User Tab** (`Users → <user> → GeoAware` via `UiTabProviderFactory`): Summary strip (total logins, clickable countries, alert emails, risk & shared-device counts), one-click triage filters (`Impossible travel`, `Email sent`, `Non-AT`, `VPN`, `Hosting`, `Shared device`, `Any risk flag`), clickable IP/Country/ASN pivots, clickable `Shared (N)` device badges jumping straight into the realm's Shared devices view, external `ipinfo.io` / `bgp.he.net` links, on-demand matching Keycloak `LOGIN` event lookup, page-size sync with Keycloak's `localStorage["pageSize"]`, and full **Export CSV**.
+  - **Realm-Wide Page** (`Configure → GeoAware` via `UiPageProviderFactory`) with two native PatternFly tabs:
+    - **Logins**: Cross-user search by username/UUID, User Federation / LDAP source (including local non-federated accounts), IP, country, ASN, Device ID, risk flags (`Shared device` + security flags), and alert emails, inline clickable `Shared (N)` badges in the Device column, click-through to each user's GeoAware tab, and realm-wide **Export CSV**.
+    - **Shared devices**: Paginated, sortable view of multi-person browsers with inline account previews, **All / On-campus (incl. UniVPN) / External** scope toggle, search, and expandable per-device account breakdown (federation, person ID grouping, login count, first/last seen, alerts, and 1-click **View all logins**).
 
 ## Build
 ```bash
@@ -42,17 +45,23 @@ spi-geoaware-geoip--ipinfo-file--db-path=/var/lib/GeoIP
 # spi-geoaware-geoip--ipinfo-file--reload-check-interval-seconds=300
 spi-geoaware-login-history--jpa--retention-hours=720
 spi-geoaware-login-history--jpa--cleanup-interval-minutes=5
-# Optional browser-continuity cookie tuning (defaults shown; set days=0 to disable):
+# Optional browser-continuity cookie & shared-device tuning (defaults shown; set days=0 to disable):
 # spi-geoaware-login-history--jpa--device-cookie-days=90
-# spi-geoaware-login-history--jpa--shared-device-user-threshold=3
+# spi-geoaware-login-history--jpa--shared-device-user-threshold=2
+# Deduplicate multiple accounts of the same human (e.g. student + employee sharing UGOPersonId):
+# spi-geoaware-login-history--jpa--shared-device-person-attribute=UGOPersonId
+# Exclude functional federations (component IDs, federation display names, or 'local') from shared-device counting:
+# spi-geoaware-login-history--jpa--shared-device-ignored-federations=YoKP-CiqR0-vPcaVT3kQ4w,2e9669b4-8c6f-4bca-b7f7-4bed8d0e706e,fe1d6291-7aed-4e41-9e37-ec14ba7af342,F3pz13GcReqiDyaREaZ6xw
+# Optional boolean user attribute (true/1/yes) to exclude individual test/service accounts inside normal federations:
+# spi-geoaware-login-history--jpa--shared-device-ignored-attribute=geoawareIgnoreShared
 
 # Optional network intelligence & impossible travel tuning (defaults shown):
 # spi-geoaware-network-intel--file--data-path=/var/lib/GeoIP
 # Physical campus networks (exempt from VPN/Hosting tags & country MFA, STILL valid AT anchors for impossible travel):
 # spi-geoaware-network-intel--file--trusted-cidrs=143.50.0.0/16
 # spi-geoaware-network-intel--file--trusted-asns=1114
-# Institutional VPN pools (subset of trusted; excluded from impossible travel because users may be physically abroad):
-# spi-geoaware-network-intel--file--trusted-vpn-cidrs=143.50.16.0/24,143.50.17.0/24,143.50.18.0/24,143.50.33.0/24,143.50.34.0/24,143.50.36.0/24,143.50.50.0/27,143.50.50.32/27,143.50.50.64/27,143.50.50.96/27,143.50.50.128/28,143.50.50.144/28,143.50.50.160/28,143.50.50.176/28,143.50.50.192/27,143.50.67.160/27,143.50.67.224/27,143.50.68.0/24,143.50.69.0/24,143.50.72.0/24,143.50.73.0/24,143.50.74.0/24,143.50.142.0/24,143.50.143.0/24,143.50.144.0/24,143.50.145.0/24
+# Institutional VPN pools (subset of trusted; excluded from impossible travel because users may be physically abroad; counts as On-campus/VPN in Shared devices):
+# spi-geoaware-network-intel--file--trusted-vpn-cidrs=10.210.0.0/16,10.214.0.0/16,143.50.16.0/24,143.50.17.0/24,143.50.18.0/24,143.50.33.0/24,143.50.34.0/24,143.50.36.0/24,143.50.50.0/27,143.50.50.32/27,143.50.50.64/27,143.50.50.96/27,143.50.50.128/28,143.50.50.144/28,143.50.50.160/28,143.50.50.176/28,143.50.50.192/27,143.50.67.160/27,143.50.67.224/27,143.50.68.0/24,143.50.69.0/24,143.50.72.0/24,143.50.73.0/24,143.50.74.0/24,143.50.142.0/24,143.50.143.0/24,143.50.144.0/24,143.50.145.0/24
 # spi-geoaware-network-intel--file--relay-asns=13335,205016
 # spi-geoaware-network-intel--file--vpn-asns=147049,141039
 # spi-geoaware-network-intel--file--ignored-target-countries=AT
@@ -95,10 +104,12 @@ After running `update-ipinfo-lite.sh` to populate `/var/lib/GeoIP/`, you can bac
 ```bash
 # 1. Dry run (prints counts, top impossible-travel pairs, and sample alerts):
 python3 migration/backfill-risk-flags.py \
-  --database KeycloakDS \
+  --database KeycloakDS_Upgrade \
   --trusted-cidrs 143.50.0.0/16 \
   --trusted-asns 1114 \
-  --trusted-vpn-cidrs 143.50.16.0/24,143.50.17.0/24,143.50.18.0/24,143.50.33.0/24,143.50.34.0/24,143.50.36.0/24,143.50.50.0/27,143.50.50.32/27,143.50.50.64/27,143.50.50.96/27,143.50.50.128/28,143.50.50.144/28,143.50.50.160/28,143.50.50.176/28,143.50.50.192/27,143.50.67.160/27,143.50.67.224/27,143.50.68.0/24,143.50.69.0/24,143.50.72.0/24,143.50.73.0/24,143.50.74.0/24,143.50.142.0/24,143.50.143.0/24,143.50.144.0/24,143.50.145.0/24
+  --trusted-vpn-cidrs 10.210.0.0/16,10.214.0.0/16,143.50.16.0/24,143.50.17.0/24,143.50.18.0/24,143.50.33.0/24,143.50.34.0/24,143.50.36.0/24,143.50.50.0/27,143.50.50.32/27,143.50.50.64/27,143.50.50.96/27,143.50.50.128/28,143.50.50.144/28,143.50.50.160/28,143.50.50.176/28,143.50.50.192/27,143.50.67.160/27,143.50.67.224/27,143.50.68.0/24,143.50.69.0/24,143.50.72.0/24,143.50.73.0/24,143.50.74.0/24,143.50.142.0/24,143.50.143.0/24,143.50.144.0/24,143.50.145.0/24 \
+  --shared-device-person-attribute UGOPersonId \
+  --shared-device-ignored-federations YoKP-CiqR0-vPcaVT3kQ4w,2e9669b4-8c6f-4bca-b7f7-4bed8d0e706e,fe1d6291-7aed-4e41-9e37-ec14ba7af342,F3pz13GcReqiDyaREaZ6xw
 
 # 2. Apply batched updates online (add --apply):
 python3 migration/backfill-risk-flags.py --database KeycloakDS --trusted-cidrs 143.50.0.0/16 --trusted-asns 1114 --trusted-vpn-cidrs ... --apply

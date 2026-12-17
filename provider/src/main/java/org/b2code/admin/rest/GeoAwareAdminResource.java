@@ -8,10 +8,15 @@ import jakarta.ws.rs.core.StreamingOutput;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.jbosslog.JBossLog;
 import org.b2code.loginhistory.DeviceCookieHelper;
+import org.b2code.loginhistory.LoginHistoryProvider;
+import org.b2code.loginhistory.SharedDevicePolicy;
 import org.b2code.persistence.entity.AsnEntity;
 import org.b2code.persistence.entity.LoginRecordEntity;
 import org.b2code.persistence.repository.LoginRecordFilter;
 import org.b2code.persistence.repository.LoginRecordRepository;
+import org.b2code.persistence.repository.SharedDevicePage;
+import org.b2code.persistence.repository.SharedDeviceQuery;
+import org.b2code.risk.NetworkIntelProvider;
 import org.b2code.risk.RiskFlags;
 import org.keycloak.component.ComponentModel;
 import org.keycloak.models.KeycloakSession;
@@ -152,6 +157,92 @@ public class GeoAwareAdminResource {
                 LOCAL_FEDERATION_LABEL,
                 "local"));
         return result;
+    }
+
+    @GET
+    @Path("shared-devices")
+    @Produces(MediaType.APPLICATION_JSON)
+    public SharedDevicePageRepresentation getSharedDevices(
+            @QueryParam("minUsers") Integer minUsers,
+            @QueryParam("scope") String scopeParam,
+            @QueryParam("sort") String sortParam,
+            @QueryParam("deviceId") String deviceIdParam,
+            @QueryParam("search") String search,
+            @QueryParam("first") @DefaultValue("0") int first,
+            @QueryParam("max") @DefaultValue("20") int max
+    ) {
+        auth.users().requireView();
+
+        SharedDevicePolicy policy = resolveSharedDevicePolicy();
+        int defaultThreshold = policy.isEnabled()
+                ? policy.effectiveThreshold()
+                : DeviceCookieHelper.DEFAULT_SHARED_DEVICE_USER_THRESHOLD;
+        int effectiveMinUsers = minUsers != null ? Math.max(2, minUsers) : defaultThreshold;
+        int clampedFirst = Math.min(Math.max(0, first), MAX_FIRST);
+        int clampedMax = max <= 0 ? DEFAULT_MAX : Math.min(max, MAX_PAGE_SIZE);
+
+        byte[] deviceIdBytes = null;
+        if (deviceIdParam != null && !deviceIdParam.isBlank()) {
+            deviceIdBytes = DeviceCookieHelper.parseHex(deviceIdParam);
+            if (deviceIdBytes == null) {
+                throw new BadRequestException("Invalid deviceId parameter (expected 32 hex characters)");
+            }
+        }
+
+        SharedDevicePolicy.ResolvedIgnoredFederations ignoredFeds = policy.resolveIgnoredFederations(realm);
+        SharedDeviceQuery query = new SharedDeviceQuery(
+                realm.getId(),
+                effectiveMinUsers,
+                SharedDeviceQuery.Scope.parse(scopeParam),
+                SharedDeviceQuery.Sort.parse(sortParam),
+                deviceIdBytes,
+                search,
+                policy,
+                ignoredFeds,
+                clampedFirst,
+                clampedMax);
+
+        LoginRecordRepository repository = session.getProvider(LoginRecordRepository.class);
+        NetworkIntelProvider networkIntel = session.getProvider(NetworkIntelProvider.class);
+        SharedDevicePage page = repository.findSharedDevicesPage(query, networkIntel);
+        List<SharedDeviceRepresentation> items = page.items().stream()
+                .map(SharedDeviceRepresentation::from)
+                .toList();
+        return new SharedDevicePageRepresentation(
+                items,
+                page.total(),
+                page.hasMore(),
+                defaultThreshold,
+                policy.personAttribute());
+    }
+
+    @GET
+    @Path("shared-devices/{deviceId}/users")
+    @Produces(MediaType.APPLICATION_JSON)
+    public List<SharedDeviceUserRepresentation> getSharedDeviceUsers(@PathParam("deviceId") String deviceIdParam) {
+        auth.users().requireView();
+
+        byte[] deviceIdBytes = DeviceCookieHelper.parseHex(deviceIdParam);
+        if (deviceIdBytes == null) {
+            throw new BadRequestException("Invalid deviceId path parameter (expected 32 hex characters)");
+        }
+
+        SharedDevicePolicy policy = resolveSharedDevicePolicy();
+        SharedDevicePolicy.ResolvedIgnoredFederations ignoredFeds = policy.resolveIgnoredFederations(realm);
+        Map<String, String> federationNames = loadFederationNameMap();
+
+        LoginRecordRepository repository = session.getProvider(LoginRecordRepository.class);
+        return repository.findUsersForSharedDevice(realm.getId(), deviceIdBytes, policy, ignoredFeds)
+                .stream()
+                .map(detail -> {
+                    String link = detail.federationId();
+                    String fedId = (link == null || link.isBlank()) ? LoginRecordFilter.LOCAL_FEDERATION : link;
+                    String fedName = (link == null || link.isBlank())
+                            ? LOCAL_FEDERATION_LABEL
+                            : federationNames.getOrDefault(link, link);
+                    return SharedDeviceUserRepresentation.from(detail, fedId, fedName);
+                })
+                .toList();
     }
 
     @GET
@@ -309,11 +400,18 @@ public class GeoAwareAdminResource {
         LoginRecordRepository repository = session.getProvider(LoginRecordRepository.class);
         Map<String, UserMeta> userMetaCache = includeUserMeta ? new HashMap<>() : null;
         Map<String, String> federationNames = includeUserMeta ? loadFederationNameMap() : null;
+        SharedDevicePolicy sharedPolicy = resolveSharedDevicePolicy();
+        SharedDevicePolicy.ResolvedIgnoredFederations ignoredFeds = sharedPolicy.resolveIgnoredFederations(realm);
+        int sharedThreshold = sharedPolicy.effectiveThreshold();
 
         if (computeTotal) {
-            List<LoginRecordRepresentation> items = repository.findFiltered(filter, clampedFirst, clampedMax)
+            List<LoginRecordEntity> pageEntities = repository.findFiltered(filter, clampedFirst, clampedMax);
+            Map<String, Long> deviceUserCounts = resolvePageDeviceUserCounts(
+                    repository, pageEntities, sharedPolicy, ignoredFeds);
+            List<LoginRecordRepresentation> items = pageEntities
                     .stream()
-                    .map(entity -> toRepresentation(entity, includeUserMeta, userMetaCache, federationNames))
+                    .map(entity -> toRepresentation(
+                            entity, includeUserMeta, userMetaCache, federationNames, deviceUserCounts, sharedThreshold))
                     .toList();
             long total = repository.countFiltered(filter);
             boolean hasMore = clampedFirst + items.size() < total;
@@ -324,10 +422,45 @@ public class GeoAwareAdminResource {
         List<LoginRecordEntity> fetched = repository.findFiltered(filter, clampedFirst, clampedMax + 1);
         boolean hasMore = fetched.size() > clampedMax;
         List<LoginRecordEntity> pageEntities = hasMore ? fetched.subList(0, clampedMax) : fetched;
+        Map<String, Long> deviceUserCounts = resolvePageDeviceUserCounts(
+                repository, pageEntities, sharedPolicy, ignoredFeds);
         List<LoginRecordRepresentation> items = pageEntities.stream()
-                .map(entity -> toRepresentation(entity, includeUserMeta, userMetaCache, federationNames))
+                .map(entity -> toRepresentation(
+                        entity, includeUserMeta, userMetaCache, federationNames, deviceUserCounts, sharedThreshold))
                 .toList();
         return new LoginRecordPageRepresentation(items, null, hasMore);
+    }
+
+    private SharedDevicePolicy resolveSharedDevicePolicy() {
+        LoginHistoryProvider history = session != null ? session.getProvider(LoginHistoryProvider.class) : null;
+        if (history == null) {
+            return SharedDevicePolicy.DEFAULT;
+        }
+        SharedDevicePolicy policy = history.getSharedDevicePolicy();
+        return policy != null ? policy : SharedDevicePolicy.DEFAULT;
+    }
+
+    private Map<String, Long> resolvePageDeviceUserCounts(
+            LoginRecordRepository repository,
+            List<LoginRecordEntity> entities,
+            SharedDevicePolicy policy,
+            SharedDevicePolicy.ResolvedIgnoredFederations ignoredFeds
+    ) {
+        if (repository == null || realm == null || realm.getId() == null || entities == null || entities.isEmpty()) {
+            return Map.of();
+        }
+        List<byte[]> deviceIds = new ArrayList<>();
+        for (LoginRecordEntity entity : entities) {
+            if (entity.getDeviceId() != null && entity.getDeviceId().length == DeviceCookieHelper.DEVICE_ID_BYTES) {
+                deviceIds.add(entity.getDeviceId());
+            }
+        }
+        if (deviceIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Long> counts = repository.countDistinctUsersByDeviceIds(
+                realm.getId(), deviceIds, policy, ignoredFeds);
+        return counts != null ? counts : Map.of();
     }
 
     private LoginRecordRepresentation toRepresentation(
@@ -336,22 +469,32 @@ public class GeoAwareAdminResource {
             LoginRecordEntity entity,
             boolean includeUserMeta,
             Map<String, UserMeta> userMetaCache,
-            Map<String, String> federationNames
+            Map<String, String> federationNames,
+            Map<String, Long> deviceUserCounts,
+            int sharedThreshold
     ) {
+        String deviceHex = DeviceCookieHelper.formatHex(entity.getDeviceId());
+        Long userCount = deviceHex != null && deviceUserCounts != null ? deviceUserCounts.get(deviceHex) : null;
+        boolean shared = userCount != null && sharedThreshold > 0 && userCount >= Math.max(2, sharedThreshold);
+
         if (!includeUserMeta) {
-            return LoginRecordRepresentation.fromEntity(entity);
+            return LoginRecordRepresentation.fromEntity(entity, null, null, null, userCount, shared);
         }
         UserMeta meta = resolveUserMetaCached(activeSession, activeRealm, entity.getUserId(), userMetaCache, federationNames);
-        return LoginRecordRepresentation.fromEntity(entity, meta.username(), meta.federationId(), meta.federationName());
+        return LoginRecordRepresentation.fromEntity(
+                entity, meta.username(), meta.federationId(), meta.federationName(), userCount, shared);
     }
 
     private LoginRecordRepresentation toRepresentation(
             LoginRecordEntity entity,
             boolean includeUserMeta,
             Map<String, UserMeta> userMetaCache,
-            Map<String, String> federationNames
+            Map<String, String> federationNames,
+            Map<String, Long> deviceUserCounts,
+            int sharedThreshold
     ) {
-        return toRepresentation(session, realm, entity, includeUserMeta, userMetaCache, federationNames);
+        return toRepresentation(
+                session, realm, entity, includeUserMeta, userMetaCache, federationNames, deviceUserCounts, sharedThreshold);
     }
 
     private Map<String, String> loadFederationNameMap() {
@@ -477,7 +620,8 @@ public class GeoAwareAdminResource {
         }
         List<LoginRecordRepresentation> reps = new ArrayList<>(entities.size());
         for (LoginRecordEntity entity : entities) {
-            reps.add(toRepresentation(activeSession, activeRealm, entity, includeUserColumns, userMetaCache, federationNames));
+            reps.add(toRepresentation(
+                    activeSession, activeRealm, entity, includeUserColumns, userMetaCache, federationNames, null, 0));
         }
         LoginRecordEntity last = entities.getLast();
         return new ExportBatch(reps, last.getTime(), last.getId());

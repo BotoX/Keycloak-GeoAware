@@ -10,11 +10,18 @@ import jakarta.ws.rs.core.StreamingOutput;
 import jakarta.ws.rs.ext.RuntimeDelegate;
 import org.b2code.TestJaxRsRuntimeDelegate;
 import org.b2code.loginhistory.DeviceCookieHelper;
+import org.b2code.loginhistory.LoginHistoryProvider;
+import org.b2code.loginhistory.SharedDevicePolicy;
 import org.b2code.persistence.entity.AsnEntity;
 import org.b2code.persistence.entity.LoginRecordEntity;
 import org.b2code.persistence.entity.UserAgentEntity;
 import org.b2code.persistence.repository.LoginRecordFilter;
 import org.b2code.persistence.repository.LoginRecordRepository;
+import org.b2code.persistence.repository.SharedDevicePage;
+import org.b2code.persistence.repository.SharedDevicePreviewUser;
+import org.b2code.persistence.repository.SharedDeviceQuery;
+import org.b2code.persistence.repository.SharedDeviceSummary;
+import org.b2code.persistence.repository.SharedDeviceUserDetail;
 import org.b2code.persistence.repository.UserLoginSummary;
 import org.b2code.risk.RiskFlags;
 import org.junit.jupiter.api.AfterAll;
@@ -91,8 +98,11 @@ class GeoAwareAdminResourceTest {
                 .deviceId(DeviceCookieHelper.parseHex("0123456789abcdef0123456789abcdef"))
                 .build();
 
+        when(realm.getId()).thenReturn("UniGraz");
         when(repository.findFiltered(any(), eq(0), eq(100))).thenReturn(List.of(entity));
         when(repository.countFiltered(any())).thenReturn(1L);
+        when(repository.countDistinctUsersByDeviceIds(eq("UniGraz"), any(), any(), any()))
+                .thenReturn(java.util.Map.of("0123456789abcdef0123456789abcdef", 5L));
 
         GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
         LoginRecordPageRepresentation page = resource.getUserLogins(
@@ -125,6 +135,8 @@ class GeoAwareAdminResourceTest {
         assertTrue(rep.emailSent());
         assertEquals(List.of("IMPOSSIBLE_TRAVEL", "HOSTING"), rep.riskFlagNames());
         assertEquals("0123456789abcdef0123456789abcdef", rep.deviceId());
+        assertEquals(5L, rep.deviceUserCount());
+        assertTrue(rep.sharedDevice());
     }
 
     @Test
@@ -348,5 +360,83 @@ class GeoAwareAdminResourceTest {
         assertNull(page.total());
         assertTrue(page.hasMore());
         verify(repository, never()).countFiltered(any());
+    }
+
+    @Test
+    void returnsRealmSharedDevicesAndDeviceUsersAndEnforcesPermissions() {
+        when(realm.getId()).thenReturn("UniGraz");
+        when(realm.getStorageProviders(UserStorageProvider.class)).thenAnswer(inv -> Stream.empty());
+        when(auth.users()).thenReturn(userAuth);
+        LoginHistoryProvider history = mock(LoginHistoryProvider.class);
+        SharedDevicePolicy policy = new SharedDevicePolicy(2, "UGOPersonId", java.util.Set.of("fed-mail"), null);
+        when(history.getSharedDevicePolicy()).thenReturn(policy);
+        when(session.getProvider(LoginHistoryProvider.class)).thenReturn(history);
+        when(session.getProvider(LoginRecordRepository.class)).thenReturn(repository);
+
+        byte[] devBytes = DeviceCookieHelper.parseHex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        Instant lastSeen = Instant.parse("2026-12-17T04:00:00Z");
+        when(repository.findSharedDevicesPage(any(SharedDeviceQuery.class), any())).thenReturn(new SharedDevicePage(
+                List.of(new SharedDeviceSummary(
+                        devBytes,
+                        7L,
+                        9L,
+                        42L,
+                        lastSeen,
+                        "143.50.10.20",
+                        "AT",
+                        1114L,
+                        "Universitaet Graz",
+                        "Chrome/130",
+                        "Windows",
+                        true,
+                        false,
+                        List.of(new SharedDevicePreviewUser("u1", "anna.emp", 2))
+                )),
+                1L,
+                false));
+
+        GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
+        SharedDevicePageRepresentation sharedPage = resource.getSharedDevices(null, "campus", "users", null, null, 0, 20);
+
+        verify(userAuth).requireView();
+        assertEquals(1, sharedPage.items().size());
+        assertEquals(2, sharedPage.defaultMinUsers());
+        assertEquals("UGOPersonId", sharedPage.personAttribute());
+        SharedDeviceRepresentation rep = sharedPage.items().getFirst();
+        assertEquals("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", rep.deviceId());
+        assertEquals(7L, rep.distinctUserCount());
+        assertEquals(9L, rep.distinctAccountCount());
+        assertEquals(42L, rep.loginCount());
+        assertEquals(lastSeen.toEpochMilli(), rep.lastSeen());
+        assertEquals("143.50.10.20", rep.lastIpAddress());
+        assertEquals("AT", rep.lastCountryCode());
+        assertEquals("Austria", rep.lastCountry());
+        assertEquals("AS1114", rep.lastAsn());
+        assertEquals("Universitaet Graz", rep.lastAsName());
+        assertTrue(rep.onCampus());
+        assertFalse(rep.trustedVpn());
+        assertEquals(1, rep.previewUsers().size());
+
+        when(repository.findUsersForSharedDevice(eq("UniGraz"), eq(devBytes), eq(policy), any()))
+                .thenReturn(List.of(new SharedDeviceUserDetail(
+                        "u1",
+                        "anna.emp",
+                        null,
+                        "P-1001",
+                        false,
+                        5L,
+                        lastSeen.minusSeconds(3600),
+                        lastSeen,
+                        "143.50.10.20",
+                        "AT",
+                        RiskFlags.SHARED_DEVICE | RiskFlags.VPN,
+                        1L)));
+
+        List<SharedDeviceUserRepresentation> users = resource.getSharedDeviceUsers("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assertEquals(1, users.size());
+        assertEquals("anna.emp", users.getFirst().username());
+        assertEquals("P-1001", users.getFirst().personId());
+        assertEquals(List.of("VPN"), users.getFirst().riskFlagNames(), "SHARED_DEVICE bit should be stripped inside per-user shared-device view");
+        assertEquals(1L, users.getFirst().emailSentCount());
     }
 }

@@ -5,6 +5,8 @@ import jakarta.persistence.Entity;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
 import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.ManyToOne;
 import jakarta.persistence.Table;
 import liquibase.Liquibase;
 import liquibase.database.Database;
@@ -12,9 +14,13 @@ import liquibase.database.DatabaseFactory;
 import liquibase.database.jvm.JdbcConnection;
 import liquibase.resource.ClassLoaderResourceAccessor;
 import org.b2code.geoip.GeoIpInfo;
+import org.b2code.loginhistory.DeviceCookieHelper;
+import org.b2code.loginhistory.SharedDevicePolicy;
 import org.b2code.persistence.entity.AsnEntity;
 import org.b2code.persistence.entity.LoginRecordEntity;
 import org.b2code.persistence.entity.UserAgentEntity;
+import org.b2code.risk.NetworkClassification;
+import org.b2code.risk.NetworkIntelProvider;
 import org.b2code.risk.RiskFlags;
 import org.hibernate.cfg.Configuration;
 import org.junit.jupiter.api.AfterEach;
@@ -33,7 +39,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class JpaLoginRecordRepositoryTest {
 
-    private static final String JDBC_URL = "jdbc:h2:mem:geoaware_test;MODE=MariaDB;DATABASE_TO_UPPER=TRUE;DB_CLOSE_DELAY=-1";
+    private static final String JDBC_URL = "jdbc:h2:mem:geoaware_test;MODE=MariaDB;DATABASE_TO_UPPER=TRUE;NON_KEYWORDS=VALUE;DB_CLOSE_DELAY=-1";
     private static final String DB_USER = "sa";
     private static final String DB_PASS = "";
 
@@ -48,6 +54,9 @@ class JpaLoginRecordRepositoryTest {
         @Column(name = "ID", length = 36, nullable = false)
         public String id;
 
+        @Column(name = "USERNAME", length = 255)
+        public String username;
+
         @Column(name = "REALM_ID", length = 255)
         public String realmId;
 
@@ -55,17 +64,38 @@ class JpaLoginRecordRepositoryTest {
         public String federationLink;
     }
 
+    @Entity(name = "UserAttributeEntity")
+    @Table(name = "USER_ATTRIBUTE")
+    public static class TestUserAttributeEntity {
+        @Id
+        @Column(name = "ID", length = 36, nullable = false)
+        public String id;
+
+        @ManyToOne
+        @JoinColumn(name = "USER_ID", nullable = false)
+        public TestUserEntity user;
+
+        @Column(name = "NAME", length = 255, nullable = false)
+        public String name;
+
+        @Column(name = "VALUE", length = 255)
+        public String value;
+    }
+
     @BeforeEach
     void setUp() throws Exception {
         try (Connection conn = DriverManager.getConnection(JDBC_URL, DB_USER, DB_PASS);
              Statement st = conn.createStatement()) {
             st.execute("DROP ALL OBJECTS");
-            st.execute("CREATE TABLE USER_ENTITY (ID VARCHAR(36) NOT NULL PRIMARY KEY, REALM_ID VARCHAR(255), FEDERATION_LINK VARCHAR(255))");
-            st.execute("INSERT INTO USER_ENTITY (ID, REALM_ID, FEDERATION_LINK) VALUES "
-                    + "('user-1', 'UniGraz', 'fed-pers'), "
-                    + "('user-2', 'UniGraz', 'fed-stud'), "
-                    + "('user-local', 'UniGraz', NULL), "
-                    + "('user-other', 'OtherRealm', 'fed-pers')");
+            st.execute("CREATE TABLE USER_ENTITY (ID VARCHAR(36) NOT NULL PRIMARY KEY, USERNAME VARCHAR(255), REALM_ID VARCHAR(255), FEDERATION_LINK VARCHAR(255))");
+            st.execute("CREATE TABLE USER_ATTRIBUTE (ID VARCHAR(36) NOT NULL PRIMARY KEY, USER_ID VARCHAR(36) NOT NULL, NAME VARCHAR(255) NOT NULL, VALUE VARCHAR(255))");
+            st.execute("INSERT INTO USER_ENTITY (ID, USERNAME, REALM_ID, FEDERATION_LINK) VALUES "
+                    + "('user-1', 'anna.emp', 'UniGraz', 'fed-pers'), "
+                    + "('user-2', 'anna.stud', 'UniGraz', 'fed-stud'), "
+                    + "('user-3', 'max.stud', 'UniGraz', 'fed-stud'), "
+                    + "('user-mail', 'office.mail', 'UniGraz', 'fed-mail'), "
+                    + "('user-local', 'local.admin', 'UniGraz', NULL), "
+                    + "('user-other', 'other.user', 'OtherRealm', 'fed-pers')");
 
             Database database = DatabaseFactory.getInstance()
                     .findCorrectDatabaseImplementation(new JdbcConnection(conn));
@@ -86,6 +116,7 @@ class JpaLoginRecordRepositoryTest {
         cfg.setProperty("hibernate.connection.password", DB_PASS);
         cfg.setProperty("hibernate.hbm2ddl.auto", "none");
         cfg.addAnnotatedClass(TestUserEntity.class);
+        cfg.addAnnotatedClass(TestUserAttributeEntity.class);
         cfg.addAnnotatedClass(UserAgentEntity.class);
         cfg.addAnnotatedClass(AsnEntity.class);
         cfg.addAnnotatedClass(LoginRecordEntity.class);
@@ -520,6 +551,209 @@ class JpaLoginRecordRepositoryTest {
         assertFalse(repository.hasCleanDeviceHistoryBefore("user-1", personalDev, base));
         assertFalse(repository.hasCleanDeviceHistoryBefore("user-2", personalDev, null));
         assertFalse(repository.hasCleanDeviceHistoryBefore("user-1", flaggedOnlyDev, null));
+
+        // Add an OtherRealm login on sharedDev and personalDev to verify strict realm isolation
+        inTx(() -> {
+            repository.recordLogin("user-other", base.plus(40, ChronoUnit.MINUTES),
+                    new GeoIpInfo("1.1.1.1", "AU", "Australia", 13335L, "cloudflare.com", "Cloudflare"),
+                    device("macOS", "15", "Safari", "Mac", false), "Safari/18", false, RiskFlags.NONE, sharedDev);
+            repository.recordLogin("user-other", base.plus(45, ChronoUnit.MINUTES),
+                    new GeoIpInfo("1.1.1.2", "AU", "Australia", 13335L, "cloudflare.com", "Cloudflare"),
+                    device("macOS", "15", "Safari", "Mac", false), "Safari/18", false, RiskFlags.NONE, personalDev);
+        });
+        em.clear();
+
+        // Batched per-page distinct user counts strictly scoped to UniGraz
+        java.util.Map<String, Long> counts = repository.countDistinctUsersByDeviceIds(
+                "UniGraz", List.of(personalDev, sharedDev, sharedDev));
+        assertEquals(1L, counts.get("11111111111111111111111111111111"));
+        assertEquals(3L, counts.get("22222222222222222222222222222222"));
+
+        // Realm-wide shared devices list must only include UniGraz users and UniGraz latest login metadata
+        List<SharedDeviceSummary> shared3 = repository.findSharedDevices("UniGraz", 3, 50);
+        assertEquals(1, shared3.size());
+        SharedDeviceSummary top = shared3.getFirst();
+        assertArrayEquals(sharedDev, top.deviceId());
+        assertEquals(3L, top.distinctUserCount());
+        assertEquals(3L, top.loginCount());
+        assertEquals("143.50.2.1", top.lastIpAddress(), "Must ignore newer OtherRealm login on same browser");
+        assertEquals("AT", top.lastCountryCode());
+        assertEquals(1114L, top.lastAsn());
+
+        // personalDev has 1 user in UniGraz + 1 in OtherRealm (= 2 total), so in UniGraz minUsers=2 must still exclude it
+        List<SharedDeviceSummary> shared2 = repository.findSharedDevices("UniGraz", 2, 50);
+        assertEquals(1, shared2.size());
+        assertArrayEquals(sharedDev, shared2.getFirst().deviceId());
+    }
+
+    @Test
+    void sharedDevicePersonDeduplicationIgnoredFederationsBackfillAndCampusScope() throws Exception {
+        // user-1 (anna.emp) and user-2 (anna.stud) are the SAME person via UGOPersonId = P-1001.
+        // user-3 (max.stud) is a DIFFERENT person (UGOPersonId = P-2002).
+        // user-mail is in ignored federation 'fed-mail'.
+        // user-local has geoawareIgnoreShared=true.
+        try (Connection conn = DriverManager.getConnection(JDBC_URL, DB_USER, DB_PASS);
+             Statement st = conn.createStatement()) {
+            st.execute("INSERT INTO USER_ATTRIBUTE (ID, USER_ID, NAME, VALUE) VALUES "
+                    + "('a1', 'user-1', 'UGOPersonId', 'P-1001'), "
+                    + "('a2', 'user-2', 'UGOPersonId', 'P-1001'), "
+                    + "('a3', 'user-3', 'UGOPersonId', 'P-2002'), "
+                    + "('a4', 'user-local', 'geoawareIgnoreShared', 'true')");
+        }
+
+        SharedDevicePolicy policy = new SharedDevicePolicy(
+                2,
+                "UGOPersonId",
+                java.util.Set.of("fed-mail"),
+                "geoawareIgnoreShared");
+        SharedDevicePolicy.ResolvedIgnoredFederations ignoredFeds =
+                new SharedDevicePolicy.ResolvedIgnoredFederations(false, java.util.Set.of("fed-mail"));
+
+        NetworkIntelProvider intel = new NetworkIntelProvider() {
+            @Override
+            public NetworkClassification classify(String ip, Long asn) {
+                if (ip != null && (ip.startsWith("143.50.") || ip.startsWith("10.210."))) {
+                    return new NetworkClassification(true, ip.startsWith("10.210."), false, false, false);
+                }
+                return NetworkClassification.NONE;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        Instant base = Instant.now().minus(48, ChronoUnit.HOURS).truncatedTo(ChronoUnit.SECONDS);
+        byte[] annaDualAccountDev = DeviceCookieHelper.parseHex("aaaa1111aaaa1111aaaa1111aaaa1111");
+        byte[] campusSharedDev = DeviceCookieHelper.parseHex("bbbb2222bbbb2222bbbb2222bbbb2222");
+        byte[] externalSharedDev = DeviceCookieHelper.parseHex("cccc3333cccc3333cccc3333cccc3333");
+
+        inTx(() -> {
+            // Anna uses student + employee + shared mailbox + ignored local test account on her own laptop => STILL 1 person!
+            repository.recordLogin("user-1", base,
+                    new GeoIpInfo("143.50.10.10", "AT", "Austria", 1114L, "uni-graz.at", "UniGraz"),
+                    device("macOS", "15", "Safari", "Mac", false), "Safari/18", false, RiskFlags.NONE, annaDualAccountDev);
+            repository.recordLogin("user-2", base.plus(5, ChronoUnit.MINUTES),
+                    new GeoIpInfo("143.50.10.10", "AT", "Austria", 1114L, "uni-graz.at", "UniGraz"),
+                    device("macOS", "15", "Safari", "Mac", false), "Safari/18", false, RiskFlags.NONE, annaDualAccountDev);
+            repository.recordLogin("user-mail", base.plus(6, ChronoUnit.MINUTES),
+                    new GeoIpInfo("143.50.10.10", "AT", "Austria", 1114L, "uni-graz.at", "UniGraz"),
+                    device("macOS", "15", "Safari", "Mac", false), "Safari/18", false, RiskFlags.NONE, annaDualAccountDev);
+            repository.recordLogin("user-local", base.plus(7, ChronoUnit.MINUTES),
+                    new GeoIpInfo("143.50.10.10", "AT", "Austria", 1114L, "uni-graz.at", "UniGraz"),
+                    device("macOS", "15", "Safari", "Mac", false), "Safari/18", false, RiskFlags.NONE, annaDualAccountDev);
+
+            // Campus/UniVPN shared browser (2 distinct people: Anna with 2 accounts + Max, last IP on 10.210.x.x UniVPN)
+            repository.recordLogin("user-1", base.plus(10, ChronoUnit.MINUTES),
+                    new GeoIpInfo("143.50.20.1", "AT", "Austria", 1114L, "uni-graz.at", "UniGraz"),
+                    device("Windows", "11", "Chrome", "Other", false), "Chrome/130", false, RiskFlags.NONE, campusSharedDev);
+            repository.recordLogin("user-2", base.plus(12, ChronoUnit.MINUTES),
+                    new GeoIpInfo("143.50.20.1", "AT", "Austria", 1114L, "uni-graz.at", "UniGraz"),
+                    device("Windows", "11", "Chrome", "Other", false), "Chrome/130", false, RiskFlags.NONE, campusSharedDev);
+            repository.recordLogin("user-3", base.plus(20, ChronoUnit.MINUTES),
+                    new GeoIpInfo("10.210.5.12", "AT", "Austria", 1114L, "uni-graz.at", "UniGraz"),
+                    device("Windows", "11", "Chrome", "Other", false), "Chrome/130", true, RiskFlags.SHARED_DEVICE, campusSharedDev);
+
+            // External shared browser (Anna + Max from an external IP)
+            repository.recordLogin("user-1", base.plus(30, ChronoUnit.MINUTES),
+                    new GeoIpInfo("80.109.10.5", "AT", "Austria", 8447L, "a1.net", "A1"),
+                    device("Linux", "6", "Firefox", "Other", false), "Firefox/132", false, RiskFlags.SHARED_DEVICE | RiskFlags.VPN, externalSharedDev);
+            repository.recordLogin("user-3", base.plus(35, ChronoUnit.MINUTES),
+                    new GeoIpInfo("80.109.10.5", "AT", "Austria", 8447L, "a1.net", "A1"),
+                    device("Linux", "6", "Firefox", "Other", false), "Firefox/132", false, RiskFlags.SHARED_DEVICE, externalSharedDev);
+        });
+        em.clear();
+
+        // 1. Login-time evaluation: Anna's dual-account + mail + ignored laptop stays 1 person (NOT shared!)
+        SharedDeviceEvaluation annaEval = repository.evaluateSharedDeviceForLogin(
+                annaDualAccountDev, "user-2", policy, ignoredFeds, 2);
+        assertEquals(1, annaEval.previousDistinctPersons());
+        assertEquals(1, annaEval.currentDistinctPersons());
+        assertFalse(annaEval.isShared(2));
+
+        // If Max (user-3) now logs into Anna's laptop => crosses threshold 1 -> 2!
+        SharedDeviceEvaluation crossingEval = repository.evaluateSharedDeviceForLogin(
+                annaDualAccountDev, "user-3", policy, ignoredFeds, 2);
+        assertEquals(1, crossingEval.previousDistinctPersons());
+        assertEquals(2, crossingEval.currentDistinctPersons());
+        assertTrue(crossingEval.isShared(2));
+        assertTrue(crossingEval.crossedThreshold(2));
+
+        // One-time backfill marks earlier rows on campusSharedDev with SHARED_DEVICE bit
+        int updated = inTxReturn(() -> repository.markDeviceRowsShared(campusSharedDev));
+        assertEquals(2, updated);
+        em.clear();
+
+        // 2. Risk flag filtering: SHARED_DEVICE matches bit 16; ANY excludes SHARED_DEVICE-only rows!
+        List<LoginRecordEntity> sharedFlagRows = repository.findFiltered(
+                LoginRecordFilter.builder().realmId("UniGraz").riskFlagMask(RiskFlags.SHARED_DEVICE).build(), 0, 20);
+        assertEquals(5, sharedFlagRows.size());
+        List<LoginRecordEntity> anyRiskRows = repository.findFiltered(
+                LoginRecordFilter.builder().realmId("UniGraz").riskFlagMask(RiskFlags.ANY_RISK_MASK).build(), 0, 20);
+        assertEquals(1, anyRiskRows.size(), "ANY must only match VPN|HOSTING|RELAY|IMPOSSIBLE_TRAVEL, not SHARED_DEVICE-only rows");
+        assertTrue(RiskFlags.hasFlag(anyRiskRows.getFirst().getRiskFlags(), RiskFlags.VPN));
+
+        // Clean country history still recognizes AT from SHARED_DEVICE-only campus row
+        assertTrue(repository.hasCleanCountryHistoryBefore("user-3", "AT", base.plus(25, ChronoUnit.MINUTES)));
+        // User summary tracks sharedDeviceCount separately
+        UserLoginSummary maxSummary = repository.summarizeUser("user-3");
+        assertEquals(2L, maxSummary.sharedDeviceCount());
+
+        // 3. Per-page badge counts deduplicate by UGOPersonId & ignored federations
+        java.util.Map<String, Long> badgeCounts = repository.countDistinctUsersByDeviceIds(
+                "UniGraz", List.of(annaDualAccountDev, campusSharedDev, externalSharedDev), policy, ignoredFeds);
+        assertEquals(1L, badgeCounts.get("aaaa1111aaaa1111aaaa1111aaaa1111"));
+        assertEquals(2L, badgeCounts.get("bbbb2222bbbb2222bbbb2222bbbb2222"));
+        assertEquals(2L, badgeCounts.get("cccc3333cccc3333cccc3333cccc3333"));
+
+        // 4. Paginated Shared Devices tab: excludes annaDualAccountDev, includes previewUsers & campus/external scope
+        SharedDevicePage allPage = repository.findSharedDevicesPage(
+                new SharedDeviceQuery("UniGraz", 2, SharedDeviceQuery.Scope.ALL, SharedDeviceQuery.Sort.LAST_SEEN,
+                        null, null, policy, ignoredFeds, 0, 1),
+                intel);
+        assertEquals(1, allPage.items().size());
+        assertEquals(2L, allPage.total());
+        assertTrue(allPage.hasMore());
+        assertArrayEquals(externalSharedDev, allPage.items().getFirst().deviceId());
+        assertFalse(allPage.items().getFirst().onCampus());
+        assertEquals(2, allPage.items().getFirst().previewUsers().size());
+
+        // Campus scope includes UniVPN (10.210.5.12 => onCampus=true, trustedVpn=true)
+        SharedDevicePage campusPage = repository.findSharedDevicesPage(
+                new SharedDeviceQuery("UniGraz", 2, SharedDeviceQuery.Scope.CAMPUS, SharedDeviceQuery.Sort.USERS,
+                        null, null, policy, ignoredFeds, 0, 20),
+                intel);
+        assertEquals(1, campusPage.items().size());
+        SharedDeviceSummary campusSummary = campusPage.items().getFirst();
+        assertArrayEquals(campusSharedDev, campusSummary.deviceId());
+        assertEquals(2L, campusSummary.distinctUserCount());
+        assertEquals(3L, campusSummary.distinctAccountCount());
+        assertTrue(campusSummary.onCampus());
+        assertTrue(campusSummary.trustedVpn());
+        assertEquals(2, campusSummary.previewUsers().size());
+
+        // External scope returns only externalSharedDev
+        SharedDevicePage externalPage = repository.findSharedDevicesPage(
+                new SharedDeviceQuery("UniGraz", 2, SharedDeviceQuery.Scope.EXTERNAL, SharedDeviceQuery.Sort.USERS,
+                        null, null, policy, ignoredFeds, 0, 20),
+                intel);
+        assertEquals(1, externalPage.items().size());
+        assertArrayEquals(externalSharedDev, externalPage.items().getFirst().deviceId());
+
+        // 5. Detailed per-device user list includes personId, loginCount, emailSentCount, and ignored flag
+        List<SharedDeviceUserDetail> campusUsers = repository.findUsersForSharedDevice(
+                "UniGraz", campusSharedDev, policy, ignoredFeds);
+        assertEquals(3, campusUsers.size());
+        assertEquals("user-3", campusUsers.getFirst().userId());
+        assertEquals("P-2002", campusUsers.getFirst().personId());
+        assertEquals(1L, campusUsers.getFirst().emailSentCount());
+        assertFalse(campusUsers.getFirst().ignored());
+
+        List<SharedDeviceUserDetail> annaUsers = repository.findUsersForSharedDevice(
+                "UniGraz", annaDualAccountDev, policy, ignoredFeds);
+        assertEquals(4, annaUsers.size());
+        long ignoredCount = annaUsers.stream().filter(SharedDeviceUserDetail::ignored).count();
+        assertEquals(2L, ignoredCount, "user-mail (ignored federation) and user-local (ignored attribute) must be marked ignored");
     }
 
     private static DeviceRepresentation device(String os, String osVersion, String browser, String deviceType, boolean mobile) {

@@ -47,6 +47,8 @@ FLAG_IMPOSSIBLE_TRAVEL = 1 << 0
 FLAG_VPN = 1 << 1
 FLAG_HOSTING = 1 << 2
 FLAG_RELAY = 1 << 3
+FLAG_SHARED_DEVICE = 1 << 4
+FLAG_ANY_SECURITY = FLAG_IMPOSSIBLE_TRAVEL | FLAG_VPN | FLAG_HOSTING | FLAG_RELAY
 
 EARTH_RADIUS_KM = 6371.0088
 RECENT_LOGINS_LOOKBACK_LIMIT = 50
@@ -590,7 +592,153 @@ def format_risk_flags(flags: int) -> str:
         names.append("HOSTING")
     if flags & FLAG_RELAY:
         names.append("RELAY")
+    if flags & FLAG_SHARED_DEVICE:
+        names.append("SHARED_DEVICE")
     return ",".join(names) if names else "NONE"
+
+
+def sql_quote(val: str) -> str:
+    return "'" + val.replace("\\", "\\\\").replace("'", "''") + "'"
+
+
+def parse_csv_tokens(raw: str) -> list[str]:
+    if not raw:
+        return []
+    return [part.strip() for part in raw.replace(";", ",").split(",") if part.strip()]
+
+
+def load_shared_devices(
+    base_cmd: list[str],
+    threshold: int,
+    person_attr: str,
+    ignored_federations_raw: str,
+    ignored_attr: str,
+) -> set[str]:
+    """Identify shared DEVICE_ID hex strings with 1:1 parity to SharedDevicePolicy."""
+    effective_threshold = max(2, threshold)
+    ignored_tokens = parse_csv_tokens(ignored_federations_raw)
+    ignore_local = any(tok.lower() in ("local", "__local__") for tok in ignored_tokens)
+    fed_tokens = [tok for tok in ignored_tokens if tok.lower() not in ("local", "__local__")]
+
+    # Fast path when no person attribute or exclusions are configured
+    if not person_attr and not ignored_attr and not ignore_local and not fed_tokens:
+        q = (
+            "SELECT LOWER(HEX(DEVICE_ID)) FROM geoaware_login "
+            "WHERE DEVICE_ID IS NOT NULL "
+            f"GROUP BY DEVICE_ID HAVING COUNT(DISTINCT USER_ID) >= {effective_threshold}"
+        )
+        res = subprocess.run(
+            base_cmd + ["--batch", "--raw", "--skip-column-names", "-e", q],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            return set()
+        return {line.strip().lower() for line in res.stdout.splitlines() if line.strip()}
+
+    # Resolve federation display names -> component IDs as well as accepting IDs directly
+    ignored_fed_ids: set[str] = set(fed_tokens)
+    if fed_tokens:
+        lower_set = {t.lower() for t in fed_tokens}
+        fed_res = subprocess.run(
+            base_cmd
+            + [
+                "--batch",
+                "--raw",
+                "--skip-column-names",
+                "-e",
+                "SELECT ID, COALESCE(NAME, '') FROM COMPONENT "
+                "WHERE PROVIDER_TYPE = 'org.keycloak.storage.UserStorageProvider'",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if fed_res.returncode == 0:
+            for line in fed_res.stdout.splitlines():
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) >= 2 and (parts[0].lower() in lower_set or parts[1].strip().lower() in lower_set):
+                    ignored_fed_ids.add(parts[0])
+
+    # Pull (device_id, user_id, federation_link) only for devices with >= threshold distinct user IDs
+    cand_q = (
+        "SELECT LOWER(HEX(r.DEVICE_ID)), r.USER_ID, COALESCE(u.FEDERATION_LINK, '') "
+        "FROM geoaware_login r "
+        "INNER JOIN ("
+        "  SELECT DEVICE_ID FROM geoaware_login "
+        "  WHERE DEVICE_ID IS NOT NULL "
+        f"  GROUP BY DEVICE_ID HAVING COUNT(DISTINCT USER_ID) >= {effective_threshold}"
+        ") c ON c.DEVICE_ID = r.DEVICE_ID "
+        "LEFT JOIN USER_ENTITY u ON u.ID = r.USER_ID "
+        "GROUP BY r.DEVICE_ID, r.USER_ID, u.FEDERATION_LINK"
+    )
+    cand_res = subprocess.run(
+        base_cmd + ["--batch", "--raw", "--skip-column-names", "-e", cand_q],
+        capture_output=True,
+        text=True,
+    )
+    if cand_res.returncode != 0 or not cand_res.stdout.strip():
+        return set()
+
+    users_by_device: dict[str, set[str]] = collections.defaultdict(set)
+    active_users: set[str] = set()
+    for line in cand_res.stdout.splitlines():
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) < 2:
+            continue
+        dev_hex = parts[0].strip().lower()
+        uid = parts[1].strip()
+        fed_link = parts[2].strip() if len(parts) >= 3 else ""
+        if not dev_hex or not uid:
+            continue
+        if (not fed_link and ignore_local) or (fed_link and fed_link in ignored_fed_ids):
+            continue
+        users_by_device[dev_hex].add(uid)
+        active_users.add(uid)
+
+    if not active_users:
+        return set()
+
+    person_by_user: dict[str, str] = {}
+    ignored_attr_users: set[str] = set()
+    attr_names = [a for a in (person_attr.strip(), ignored_attr.strip()) if a]
+    if attr_names:
+        in_attrs = ",".join(sql_quote(a) for a in dict.fromkeys(attr_names))
+        uid_list = list(active_users)
+        for i in range(0, len(uid_list), 500):
+            chunk = uid_list[i : i + 500]
+            in_uids = ",".join(sql_quote(u) for u in chunk)
+            attr_q = (
+                "SELECT USER_ID, NAME, COALESCE(VALUE, '') FROM USER_ATTRIBUTE "
+                f"WHERE USER_ID IN ({in_uids}) AND NAME IN ({in_attrs})"
+            )
+            attr_res = subprocess.run(
+                base_cmd + ["--batch", "--raw", "--skip-column-names", "-e", attr_q],
+                capture_output=True,
+                text=True,
+            )
+            if attr_res.returncode != 0:
+                continue
+            for line in attr_res.stdout.splitlines():
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 3:
+                    continue
+                uid, name, val = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                if person_attr and name == person_attr.strip() and val and uid not in person_by_user:
+                    person_by_user[uid] = val
+                if ignored_attr and name == ignored_attr.strip() and val.lower() in ("true", "1", "yes"):
+                    ignored_attr_users.add(uid)
+
+    shared: set[str] = set()
+    for dev_hex, uids in users_by_device.items():
+        persons: set[str] = set()
+        for uid in uids:
+            if uid in ignored_attr_users:
+                continue
+            pid = person_by_user.get(uid)
+            persons.add(f"attr:{pid}" if pid else f"uid:{uid}")
+        if len(persons) >= effective_threshold:
+            shared.add(dev_hex)
+    return shared
 
 
 def evaluate_impossible_travel(
@@ -725,7 +873,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--familiar-country-hours", type=int, default=DEFAULT_FAMILIAR_COUNTRY_HOURS, help="Min age in hours of clean history to treat a country as familiar; 0 disables (default: 24)")
     p.add_argument("--familiar-diff-device-min-distance-km", type=float, default=DEFAULT_FAMILIAR_DIFF_DEVICE_MIN_DISTANCE_KM, help="Min distance in km to flag a familiar country on a different device (default: 3000)")
     p.add_argument("--same-device-min-distance-km", type=float, default=DEFAULT_SAME_DEVICE_MIN_DISTANCE_KM, help="Min distance in km to flag an unfamiliar country on the exact same device; 0 disables (default: 1500)")
-    p.add_argument("--shared-device-user-threshold", type=int, default=3, help="Distinct users on one DEVICE_ID to treat it as a shared/kiosk PC; 0 disables (default: 3)")
+    p.add_argument("--shared-device-user-threshold", type=int, default=2, help="Distinct people on one DEVICE_ID to treat it as a shared/kiosk PC; 0 disables (default: 2)")
+    p.add_argument("--shared-device-person-attribute", default="", help="Optional Keycloak user attribute (e.g. UGOPersonId) deduplicating multiple accounts of the same person")
+    p.add_argument("--shared-device-ignored-federations", default="", help="Comma-separated federation IDs, names, or 'local' excluded from shared-device counting")
+    p.add_argument("--shared-device-ignored-attribute", default="", help="Optional boolean user attribute name excluding individual accounts from shared-device counting")
     p.add_argument("--batch-size", type=int, default=1000, help="IDs per UPDATE statement (default: 1000)")
     p.add_argument("--commit-every", type=int, default=5000, help="Commit transaction every N updated rows (default: 5000)")
     p.add_argument("--sample-limit", type=int, default=20, help="Max sample impossible-travel rows to print (default: 20)")
@@ -838,19 +989,13 @@ def main(argv: list[str] | None = None) -> int:
     has_device_id_col = col_check.returncode == 0 and bool(col_check.stdout.strip())
     shared_devices: set[str] = set()
     if has_device_id_col and args.shared_device_user_threshold > 0:
-        threshold = max(2, args.shared_device_user_threshold)
-        shared_q = (
-            "SELECT LOWER(HEX(DEVICE_ID)) FROM geoaware_login "
-            "WHERE DEVICE_ID IS NOT NULL "
-            f"GROUP BY DEVICE_ID HAVING COUNT(DISTINCT USER_ID) >= {threshold}"
+        shared_devices = load_shared_devices(
+            base_cmd,
+            args.shared_device_user_threshold,
+            args.shared_device_person_attribute,
+            args.shared_device_ignored_federations,
+            args.shared_device_ignored_attribute,
         )
-        shared_res = subprocess.run(
-            base_cmd + ["--batch", "--raw", "--skip-column-names", "-e", shared_q],
-            capture_output=True,
-            text=True,
-        )
-        if shared_res.returncode == 0:
-            shared_devices = {line.strip().lower() for line in shared_res.stdout.splitlines() if line.strip()}
 
     if has_device_id_col:
         query = (
@@ -902,6 +1047,7 @@ def main(argv: list[str] | None = None) -> int:
     count_vpn = 0
     count_hosting = 0
     count_relay = 0
+    count_shared_device = 0
     jump_pairs: collections.Counter[str] = collections.Counter()
     jump_users: collections.Counter[str] = collections.Counter()
     jump_asns: collections.Counter[int] = collections.Counter()
@@ -952,6 +1098,11 @@ def main(argv: list[str] | None = None) -> int:
             flags |= FLAG_RELAY
             count_relay += 1
 
+        is_shared_dev = bool(device_id) and device_id in shared_devices
+        if is_shared_dev:
+            flags |= FLAG_SHARED_DEVICE
+            count_shared_device += 1
+
         # Match ImpossibleTravelDetector.java: institutional VPN (trusted_vpn), relay, and commercial VPN
         # are excluded; physical campus (trusted && !trusted_vpn) stays as a valid physical anchor/target.
         if cc and not trusted_vpn and not relay and not vpn:
@@ -972,7 +1123,7 @@ def main(argv: list[str] | None = None) -> int:
                 familiar_diff_dev_min_km=familiar_diff_dev_min_km,
                 same_dev_min_km=same_dev_min_km,
                 device_id=device_id,
-                is_shared_device=bool(device_id) and device_id in shared_devices,
+                is_shared_device=is_shared_dev,
                 earliest_clean_device_ts=earliest_clean_device_ts,
             )
             if hit:
@@ -997,14 +1148,15 @@ def main(argv: list[str] | None = None) -> int:
                     )
             recent_valid.append((ts, cc, ua_id, device_id))
 
-        # Track earliest clean (RISK_FLAGS = 0) login per country, (ASN, country), and device_id for familiarity
-        if flags == FLAG_NONE:
+        # Track earliest clean (no security flags) login per country / (ASN, country),
+        # and strictly non-shared clean login (flags == 0) per personal device_id for familiarity
+        if (flags & FLAG_ANY_SECURITY) == 0:
             if cc:
                 if cc not in earliest_clean_ts:
                     earliest_clean_ts[cc] = ts
                 if asn_val > 0 and (asn_val, cc) not in earliest_clean_asn_ts:
                     earliest_clean_asn_ts[(asn_val, cc)] = ts
-            if device_id and device_id not in shared_devices and device_id not in earliest_clean_device_ts:
+            if flags == FLAG_NONE and device_id and not is_shared_dev and device_id not in earliest_clean_device_ts:
                 earliest_clean_device_ts[device_id] = ts
 
         if flags != existing_flags:
@@ -1055,6 +1207,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  VPN              : {count_vpn:,}")
     print(f"  HOSTING          : {count_hosting:,}")
     print(f"  RELAY            : {count_relay:,}")
+    print(f"  SHARED_DEVICE    : {count_shared_device:,}")
 
     if jump_pairs:
         print("\nTop impossible-travel country pairs:")

@@ -74,7 +74,7 @@ class NetworkIntelAndImpossibleTravelTest {
         Config.Scope scope = mockScope(Map.of(
                 "dataPath", tempDir.toString(),
                 "trustedCidrs", "143.50.0.0/16",
-                "trustedVpnCidrs", "143.50.16.0/24,143.50.50.0/27",
+                "trustedVpnCidrs", "10.210.0.0/16,10.214.0.0/16,143.50.16.0/24,143.50.50.0/27",
                 "relayAsns", "13335,205016",
                 "vpnAsns", "147049,141039"
         ));
@@ -90,11 +90,23 @@ class NetworkIntelAndImpossibleTravelTest {
         assertFalse(campus.trustedVpn());
         assertEquals(RiskFlags.NONE, campus.toRiskFlags());
 
-        // Institutional UniVPN pool => trusted=true, trustedVpn=true
+        // Institutional UniVPN pool (public & RFC1918 10.210/10.214 overriding 10.0.0.0/8) => trusted=true, trustedVpn=true
         NetworkClassification uniVpn = intel.classify("143.50.16.42", 1114L);
         assertTrue(uniVpn.trusted());
         assertTrue(uniVpn.trustedVpn());
         assertEquals(RiskFlags.NONE, uniVpn.toRiskFlags());
+
+        NetworkClassification rfc1918Vpn1 = intel.classify("10.210.12.34", null);
+        assertTrue(rfc1918Vpn1.trusted());
+        assertTrue(rfc1918Vpn1.trustedVpn());
+
+        NetworkClassification rfc1918Vpn2 = intel.classify("10.214.99.1", null);
+        assertTrue(rfc1918Vpn2.trusted());
+        assertTrue(rfc1918Vpn2.trustedVpn());
+
+        NetworkClassification campusPrivate = intel.classify("10.20.1.5", null);
+        assertTrue(campusPrivate.trusted());
+        assertFalse(campusPrivate.trustedVpn());
 
         // Poisoned 0.0.0.0/0 in feeds must NOT match ordinary residential IPs
         NetworkClassification residential = intel.classify("80.109.10.5", 8447L);

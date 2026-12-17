@@ -6,6 +6,7 @@ import org.b2code.geoip.GeoIpProvider;
 import org.b2code.persistence.entity.LoginRecordEntity;
 import org.b2code.persistence.entity.UserAgentEntity;
 import org.b2code.persistence.repository.LoginRecordRepository;
+import org.b2code.persistence.repository.SharedDeviceEvaluation;
 import org.b2code.risk.ImpossibleTravelPolicy;
 import org.b2code.risk.NetworkClassification;
 import org.b2code.risk.NetworkIntelProvider;
@@ -226,17 +227,42 @@ class JpaLoginHistoryProviderTest {
         when(headers.getCookies()).thenReturn(java.util.Map.of(
                 DeviceCookieHelper.COOKIE_NAME, new jakarta.ws.rs.core.Cookie.Builder(DeviceCookieHelper.COOKIE_NAME).value("jwt").build()));
         when(tokens.decode("jwt", GeoAwareDeviceToken.class)).thenReturn(token);
-        when(txRepository.countDistinctUsersForDevice(rawId, 3)).thenReturn(1);
+        when(txRepository.evaluateSharedDeviceForLogin(eq(rawId), eq("user-1"), any(), any(), eq(2)))
+                .thenReturn(new SharedDeviceEvaluation(1, 1));
         when(txRepository.hasCleanDeviceHistoryBefore(eq("user-1"), eq(rawId), isNull())).thenReturn(true);
         assertFalse(provider.isUnknownDevice(0));
 
-        // Shared kiosk PC (>= 3 users) => always unknown device
-        when(txRepository.countDistinctUsersForDevice(rawId, 3)).thenReturn(3);
+        // Shared kiosk PC (>= 2 distinct people) => always unknown device
+        when(txRepository.evaluateSharedDeviceForLogin(eq(rawId), eq("user-1"), any(), any(), eq(2)))
+                .thenReturn(new SharedDeviceEvaluation(2, 2));
         assertTrue(provider.isUnknownDevice(0));
 
         // When device cookies are disabled (days <= 0) => fail-open (false)
-        JpaLoginHistoryProvider disabled = new JpaLoginHistoryProvider(outerSession, 0, 3);
+        JpaLoginHistoryProvider disabled = new JpaLoginHistoryProvider(outerSession, 0, 2);
         assertFalse(disabled.isUnknownDevice(0));
+    }
+
+    @Test
+    void trackSetsSharedDeviceBitAndBackfillsEarlierRowsOnThresholdCrossing() {
+        byte[] devId = DeviceCookieHelper.parseHex("fedcba9876543210fedcba9876543210");
+        when(txRepository.evaluateSharedDeviceForLogin(eq(devId), eq("user-1"), any(), any(), eq(2)))
+                .thenReturn(new SharedDeviceEvaluation(1, 2));
+        when(txRepository.markDeviceRowsShared(devId)).thenReturn(3);
+
+        Event event = loginEvent();
+        provider.track(new DeviceRepresentation(), "Mozilla/5.0", event, false, devId, devId);
+
+        verify(txRepository).markDeviceRowsShared(devId);
+        verify(txRepository).recordLogin(
+                eq("user-1"),
+                eq(Instant.ofEpochMilli(event.getTime())),
+                any(GeoIpInfo.class),
+                any(DeviceRepresentation.class),
+                eq("Mozilla/5.0"),
+                eq(false),
+                eq(RiskFlags.SHARED_DEVICE),
+                eq(devId)
+        );
     }
 
     private static Event loginEvent() {

@@ -30,6 +30,14 @@ public interface LoginHistoryProvider extends Provider {
         return false;
     }
 
+    default int getSharedDeviceUserThreshold() {
+        return getSharedDevicePolicy().userThreshold();
+    }
+
+    default SharedDevicePolicy getSharedDevicePolicy() {
+        return SharedDevicePolicy.DEFAULT;
+    }
+
     default boolean isImpossibleTravel(int windowMinutes, boolean triggerOnVpn, boolean triggerOnHosting) {
         return isImpossibleTravel(windowMinutes, triggerOnVpn, triggerOnHosting, false);
     }

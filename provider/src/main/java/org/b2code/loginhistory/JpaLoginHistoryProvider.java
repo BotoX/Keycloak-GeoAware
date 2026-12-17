@@ -7,6 +7,7 @@ import org.b2code.geoip.GeoIpInfo;
 import org.b2code.geoip.GeoIpProvider;
 import org.b2code.persistence.entity.LoginRecordEntity;
 import org.b2code.persistence.repository.LoginRecordRepository;
+import org.b2code.persistence.repository.SharedDeviceEvaluation;
 import org.b2code.risk.DeviceFingerprint;
 import org.b2code.risk.ImpossibleTravelDetector;
 import org.b2code.risk.ImpossibleTravelPolicy;
@@ -44,19 +45,23 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
     private final LoginRecordRepository loginRecordRepository;
     private final NetworkIntelProvider networkIntelProvider;
     private final int deviceCookieDays;
-    private final int sharedDeviceUserThreshold;
+    private final SharedDevicePolicy sharedDevicePolicy;
 
     public JpaLoginHistoryProvider(KeycloakSession session) {
-        this(session, DeviceCookieHelper.DEFAULT_COOKIE_DAYS, DeviceCookieHelper.DEFAULT_SHARED_DEVICE_USER_THRESHOLD);
+        this(session, DeviceCookieHelper.DEFAULT_COOKIE_DAYS, SharedDevicePolicy.DEFAULT);
     }
 
     public JpaLoginHistoryProvider(KeycloakSession session, int deviceCookieDays, int sharedDeviceUserThreshold) {
+        this(session, deviceCookieDays, new SharedDevicePolicy(sharedDeviceUserThreshold, null, java.util.Set.of(), null));
+    }
+
+    public JpaLoginHistoryProvider(KeycloakSession session, int deviceCookieDays, SharedDevicePolicy sharedDevicePolicy) {
         this.session = session;
         this.geoIpProvider = session.getProvider(GeoIpProvider.class);
         this.loginRecordRepository = session.getProvider(LoginRecordRepository.class);
         this.networkIntelProvider = session.getProvider(NetworkIntelProvider.class);
         this.deviceCookieDays = deviceCookieDays;
-        this.sharedDeviceUserThreshold = sharedDeviceUserThreshold;
+        this.sharedDevicePolicy = sharedDevicePolicy != null ? sharedDevicePolicy : SharedDevicePolicy.DEFAULT;
         checkEventListenerConfigured();
     }
 
@@ -93,6 +98,10 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
                 ? effectiveDeviceId
                 : null;
 
+        RealmModel outerRealm = session.getContext() != null ? session.getContext().getRealm() : null;
+        SharedDevicePolicy.ResolvedIgnoredFederations preResolvedIgnored =
+                sharedDevicePolicy.resolveIgnoredFederations(outerRealm);
+
         for (int attempt = 1; attempt <= MAX_RECORD_ATTEMPTS; attempt++) {
             try {
                 KeycloakModelUtils.runJobInTransaction(session.getKeycloakSessionFactory(), txSession -> {
@@ -104,7 +113,20 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
                             : basePolicy;
                     int riskFlags = baseRiskFlags;
 
-                    boolean sharedDevice = isSharedDevice(txRepo, normalizedIncomingId);
+                    SharedDevicePolicy.ResolvedIgnoredFederations resolvedIgnored = preResolvedIgnored;
+                    if (outerRealm == null && sharedDevicePolicy.hasIgnoredFederations()
+                            && event.getRealmId() != null && txSession.realms() != null) {
+                        RealmModel txRealm = txSession.realms().getRealm(event.getRealmId());
+                        resolvedIgnored = sharedDevicePolicy.resolveIgnoredFederations(txRealm);
+                    }
+
+                    int threshold = sharedDevicePolicy.effectiveThreshold();
+                    SharedDeviceEvaluation sharedEval = evaluateSharedDevice(
+                            txRepo, normalizedIncomingId, event.getUserId(), resolvedIgnored, threshold);
+                    boolean sharedDevice = sharedEval.isShared(threshold);
+                    if (sharedDevice) {
+                        riskFlags |= RiskFlags.SHARED_DEVICE;
+                    }
                     DeviceFingerprint currentDevice = DeviceFingerprint.from(
                             rawUserAgent, device, normalizedIncomingId, sharedDevice);
 
@@ -154,6 +176,14 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
                                 travel.familiarCountry(),
                                 geoIpInfo.ip(),
                                 geoIpInfo.formattedAsn());
+                    }
+
+                    if (sharedEval.crossedThreshold(threshold) && normalizedIncomingId != null) {
+                        int taggedEarlier = txRepo.markDeviceRowsShared(normalizedIncomingId);
+                        if (taggedEarlier > 0) {
+                            log.debugf("Browser crossed shared-device threshold (%d): tagged %d earlier row(s)",
+                                    threshold, taggedEarlier);
+                        }
                     }
 
                     txRepo.recordLogin(
@@ -226,7 +256,7 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
         if (deviceId == null) {
             return true;
         }
-        if (isSharedDevice(loginRecordRepository, deviceId)) {
+        if (isSharedDevice(loginRecordRepository, deviceId, userId)) {
             return true;
         }
         Instant cutoff = minAgeHours > 0
@@ -235,15 +265,38 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
         return !loginRecordRepository.hasCleanDeviceHistoryBefore(userId, deviceId, cutoff);
     }
 
-    private boolean isSharedDevice(LoginRecordRepository repo, byte[] deviceId) {
-        if (repo == null || deviceId == null || deviceId.length != DeviceCookieHelper.DEVICE_ID_BYTES) {
+    @Override
+    public SharedDevicePolicy getSharedDevicePolicy() {
+        return sharedDevicePolicy;
+    }
+
+    private boolean isSharedDevice(LoginRecordRepository repo, byte[] deviceId, String currentUserId) {
+        int threshold = sharedDevicePolicy.effectiveThreshold();
+        if (threshold <= 0) {
             return false;
         }
-        if (sharedDeviceUserThreshold <= 0) {
-            return false;
+        RealmModel realm = session.getContext() != null ? session.getContext().getRealm() : null;
+        SharedDevicePolicy.ResolvedIgnoredFederations resolvedIgnored =
+                sharedDevicePolicy.resolveIgnoredFederations(realm);
+        return evaluateSharedDevice(repo, deviceId, currentUserId, resolvedIgnored, threshold).isShared(threshold);
+    }
+
+    private SharedDeviceEvaluation evaluateSharedDevice(
+            LoginRecordRepository repo,
+            byte[] deviceId,
+            String currentUserId,
+            SharedDevicePolicy.ResolvedIgnoredFederations resolvedIgnored,
+            int threshold
+    ) {
+        if (repo == null || deviceId == null || deviceId.length != DeviceCookieHelper.DEVICE_ID_BYTES || threshold <= 0) {
+            return SharedDeviceEvaluation.NONE;
         }
-        int threshold = Math.max(2, sharedDeviceUserThreshold);
-        return repo.countDistinctUsersForDevice(deviceId, threshold) >= threshold;
+        return repo.evaluateSharedDeviceForLogin(
+                deviceId,
+                currentUserId,
+                sharedDevicePolicy,
+                resolvedIgnored,
+                threshold);
     }
 
     @Override
@@ -289,7 +342,7 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
         DeviceRepresentation device = deviceProvider != null ? deviceProvider.deviceRepresentation() : null;
         String rawUserAgent = RequestUserAgentHelper.extract(session);
         byte[] incomingDeviceId = deviceCookieDays > 0 ? DeviceCookieHelper.readDeviceId(session) : null;
-        boolean sharedDevice = isSharedDevice(loginRecordRepository, incomingDeviceId);
+        boolean sharedDevice = isSharedDevice(loginRecordRepository, incomingDeviceId, userId);
         DeviceFingerprint currentDevice = DeviceFingerprint.from(rawUserAgent, device, incomingDeviceId, sharedDevice);
 
         Instant now = Instant.ofEpochMilli(Time.currentTimeMillis());

@@ -31,11 +31,13 @@ public record LoginRecordRepresentation(
         boolean emailSent,
         int riskFlags,
         List<String> riskFlagNames,
-        String deviceId
+        String deviceId,
+        Long deviceUserCount,
+        boolean sharedDevice
 ) {
 
     public static LoginRecordRepresentation fromEntity(LoginRecordEntity entity) {
-        return fromEntity(entity, null, null, null);
+        return fromEntity(entity, null, null, null, null, false);
     }
 
     public static LoginRecordRepresentation fromEntity(
@@ -43,6 +45,17 @@ public record LoginRecordRepresentation(
             String username,
             String federationId,
             String federationName
+    ) {
+        return fromEntity(entity, username, federationId, federationName, null, false);
+    }
+
+    public static LoginRecordRepresentation fromEntity(
+            LoginRecordEntity entity,
+            String username,
+            String federationId,
+            String federationName,
+            Long deviceUserCount,
+            boolean sharedDevice
     ) {
         AsnEntity asnEntity = entity.getAsn();
         UserAgentEntity uaEntity = entity.getUserAgent();
@@ -70,7 +83,9 @@ public record LoginRecordRepresentation(
                 entity.isEmailSent(),
                 flags,
                 RiskFlags.toNames(flags),
-                DeviceCookieHelper.formatHex(entity.getDeviceId())
+                DeviceCookieHelper.formatHex(entity.getDeviceId()),
+                deviceUserCount,
+                sharedDevice
         );
     }
 }

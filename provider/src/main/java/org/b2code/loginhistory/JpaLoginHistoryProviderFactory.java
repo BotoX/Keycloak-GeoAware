@@ -29,14 +29,17 @@ public class JpaLoginHistoryProviderFactory extends ServerInfoAwareFactory imple
 
     private static final String DEVICE_COOKIE_DAYS_PARAM = "deviceCookieDays";
     private static final String SHARED_DEVICE_USER_THRESHOLD_PARAM = "sharedDeviceUserThreshold";
+    private static final String SHARED_DEVICE_PERSON_ATTRIBUTE_PARAM = "sharedDevicePersonAttribute";
+    private static final String SHARED_DEVICE_IGNORED_FEDERATIONS_PARAM = "sharedDeviceIgnoredFederations";
+    private static final String SHARED_DEVICE_IGNORED_ATTRIBUTE_PARAM = "sharedDeviceIgnoredAttribute";
 
     private Config.Scope config;
     private int deviceCookieDays = DeviceCookieHelper.DEFAULT_COOKIE_DAYS;
-    private int sharedDeviceUserThreshold = DeviceCookieHelper.DEFAULT_SHARED_DEVICE_USER_THRESHOLD;
+    private SharedDevicePolicy sharedDevicePolicy = SharedDevicePolicy.DEFAULT;
 
     @Override
     public LoginHistoryProvider create(KeycloakSession session) {
-        return new JpaLoginHistoryProvider(session, deviceCookieDays, sharedDeviceUserThreshold);
+        return new JpaLoginHistoryProvider(session, deviceCookieDays, sharedDevicePolicy);
     }
 
     @Override
@@ -44,9 +47,13 @@ public class JpaLoginHistoryProviderFactory extends ServerInfoAwareFactory imple
         this.config = scope;
         if (scope != null) {
             this.deviceCookieDays = scope.getInt(DEVICE_COOKIE_DAYS_PARAM, DeviceCookieHelper.DEFAULT_COOKIE_DAYS);
-            this.sharedDeviceUserThreshold = scope.getInt(
+            int threshold = scope.getInt(
                     SHARED_DEVICE_USER_THRESHOLD_PARAM,
                     DeviceCookieHelper.DEFAULT_SHARED_DEVICE_USER_THRESHOLD);
+            String personAttr = scope.get(SHARED_DEVICE_PERSON_ATTRIBUTE_PARAM);
+            Set<String> ignoredFeds = SharedDevicePolicy.parseCsvTokens(scope.get(SHARED_DEVICE_IGNORED_FEDERATIONS_PARAM));
+            String ignoredAttr = scope.get(SHARED_DEVICE_IGNORED_ATTRIBUTE_PARAM);
+            this.sharedDevicePolicy = new SharedDevicePolicy(threshold, personAttr, ignoredFeds, ignoredAttr);
         }
     }
 
