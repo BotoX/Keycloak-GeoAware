@@ -15,25 +15,49 @@ import org.keycloak.tracing.TracingProviderUtil;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.Locale;
+import java.util.Map;
 import java.util.function.Supplier;
 
 @JBossLog
 public class IpInfoFileProvider implements GeoIpProvider {
 
+    public record AsnOverride(String asName, String asDomain) {
+    }
+
     private final Supplier<Reader> readerSupplier;
+    private final Supplier<Map<Long, AsnOverride>> asnOverridesSupplier;
     private final TracingProvider tracingProvider;
     private final boolean lookupPrivateAddresses;
 
     public IpInfoFileProvider(KeycloakSession session, Supplier<Reader> readerSupplier) {
+        this(session, readerSupplier, Map::of);
+    }
+
+    public IpInfoFileProvider(
+            KeycloakSession session,
+            Supplier<Reader> readerSupplier,
+            Supplier<Map<Long, AsnOverride>> asnOverridesSupplier
+    ) {
         this(
                 readerSupplier,
+                asnOverridesSupplier,
                 session != null ? TracingProviderUtil.getTracingProvider(session) : null,
                 isDevMode()
         );
     }
 
     IpInfoFileProvider(Supplier<Reader> readerSupplier, TracingProvider tracingProvider, boolean lookupPrivateAddresses) {
+        this(readerSupplier, Map::of, tracingProvider, lookupPrivateAddresses);
+    }
+
+    IpInfoFileProvider(
+            Supplier<Reader> readerSupplier,
+            Supplier<Map<Long, AsnOverride>> asnOverridesSupplier,
+            TracingProvider tracingProvider,
+            boolean lookupPrivateAddresses
+    ) {
         this.readerSupplier = readerSupplier;
+        this.asnOverridesSupplier = asnOverridesSupplier != null ? asnOverridesSupplier : Map::of;
         this.tracingProvider = tracingProvider;
         this.lookupPrivateAddresses = lookupPrivateAddresses;
     }
@@ -86,13 +110,28 @@ public class IpInfoFileProvider implements GeoIpProvider {
             String country = result.country() != null && !result.country().isBlank()
                     ? result.country().trim()
                     : CountryResolver.resolveName(countryCode);
+            Long asn = AsnEntity.parseAsn(result.asn());
+            String asDomain = blankToNull(result.asDomain());
+            String asName = blankToNull(result.asName());
+            if (asn != null) {
+                Map<Long, AsnOverride> overrides = asnOverridesSupplier.get();
+                AsnOverride override = overrides != null ? overrides.get(asn) : null;
+                if (override != null) {
+                    if (override.asName() != null) {
+                        asName = override.asName();
+                    }
+                    if (override.asDomain() != null) {
+                        asDomain = override.asDomain();
+                    }
+                }
+            }
             return new GeoIpInfo(
                     ipAddress,
                     countryCode,
                     country,
-                    AsnEntity.parseAsn(result.asn()),
-                    blankToNull(result.asDomain()),
-                    blankToNull(result.asName())
+                    asn,
+                    asDomain,
+                    asName
             );
         } catch (Exception e) {
             log.errorf(e, "Error while performing IPinfo Lite lookup for '%s'", ipAddress);

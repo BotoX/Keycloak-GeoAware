@@ -3,7 +3,7 @@
 Streamlined Keycloak extension targeting **Keycloak 26.8.x**, **MariaDB 10.11+**, and **IPinfo Lite `.mmdb`** for login geolocation tracking, network intelligence (VPN / Hosting / Relay), impossible travel detection, step-up MFA conditions, new-location alerts, and Admin Console history inspection.
 
 ## Features
-- **IPinfo Lite `.mmdb` provider** (`ipinfo-file`): Loads into memory (`FileMode.MEMORY`) with automatic hot-reload when the `.mmdb` file on disk is updated.
+- **IPinfo Lite `.mmdb` provider** (`ipinfo-file`): Loads into memory (`FileMode.MEMORY`) with automatic hot-reload when the `.mmdb` file or optional `asn-overrides.csv` (`asn,as_name[,as_domain]`) on disk is updated.
 - **Offline Network Intelligence & Impossible Travel** (`geoaware-network-intel` / `file`):
   - Hot-reloads free local feeds from `/var/lib/GeoIP/` (Apple iCloud Private Relay official CSV, `X4BNet/lists_vpn` VPN & Datacenter CIDRs, plus optional custom `bad-asn-list.csv`) + built-in relay ASNs (Cloudflare WARP `AS13335`, Opera Browser VPN `AS205016`), configurable commercial VPN ASNs (default PacketHub / NordVPN `AS147049,AS141039`), and configurable trusted campus/VPN CIDRs & ASNs.
   - Detects physically impossible country jumps (`IMPOSSIBLE_TRAVEL`) using conservative minimum border-to-border country distances and a commercial-jet speed limit (`900 km/h`, `500 km` min distance, `24h` max lookback, 50-login lookback depth), combined with historical familiarity (suppresses regional roaming SIMs `< 3000 km` with clean >24h country history, and suppresses intercontinental `≥ 3000 km` jumps only when both the device **and** the exact non-hosting, non-VPN ASN have clean >24h history in that country) and same-device vs. different-device awareness (relaxes unfamiliar regional `< 1500 km` hops on the exact same browser/User-Agent). Physical campus networks (`trusted-cidrs` / `trusted-asns`) remain valid physical location anchors while institutional VPN pools (`trusted-vpn-cidrs`), privacy relays, residential ignored target countries (default `AT`), and commercial VPNs (tagged `VPN` separately) are excluded. Hosting/VPS/datacenter jumps are never suppressed by familiarity, User-Agent match, or ignored target countries.
@@ -42,6 +42,7 @@ spi-geoaware-geoip--provider=ipinfo-file
 spi-geoaware-geoip--ipinfo-file--db-path=/var/lib/GeoIP
 # Optional:
 # spi-geoaware-geoip--ipinfo-file--db-name=ipinfo_lite.mmdb
+# spi-geoaware-geoip--ipinfo-file--asn-overrides-file=asn-overrides.csv
 # spi-geoaware-geoip--ipinfo-file--reload-check-interval-seconds=300
 spi-geoaware-login-history--jpa--retention-hours=720
 spi-geoaware-login-history--jpa--cleanup-interval-minutes=5
