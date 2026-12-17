@@ -24,7 +24,30 @@ public interface LoginHistoryProvider extends Provider {
         return DeviceCookieHelper.CookieState.NONE;
     }
 
-    boolean isUnknownLocation();
+    default boolean isUnknownLocation() {
+        return isUnknownLocation(0);
+    }
+
+    /**
+     * Returns true when the current login's country has not been used by the authenticated user
+     * within the last {@code lookbackDays} days (or across the full retained history when {@code <= 0}).
+     */
+    boolean isUnknownLocation(int lookbackDays);
+
+    /**
+     * Configured login-history retention window in hours ({@code <= 0} means cleanup disabled).
+     */
+    default int getRetentionHours() {
+        return 24 * 30;
+    }
+
+    /**
+     * Configured login-history retention window rounded to whole days ({@code 0} when cleanup disabled).
+     */
+    default int getRetentionDays() {
+        int hours = getRetentionHours();
+        return hours > 0 ? Math.max(1, Math.round(hours / 24.0f)) : 0;
+    }
 
     default boolean isUnknownDevice(int minAgeHours) {
         return false;

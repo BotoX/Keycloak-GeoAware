@@ -18,7 +18,7 @@ import java.util.List;
 public class IpAuthenticatorFactory extends ServerInfoAwareFactory implements AuthenticatorFactory {
 
     public static final String PROVIDER_ID = PluginConstants.PLUGIN_NAME_LOWER_CASE + "-ip";
-    public static final String DISPLAY_TYPE = PluginConstants.PLUGIN_NAME + " IP";
+    public static final String DISPLAY_TYPE = PluginConstants.PLUGIN_NAME + " Action";
 
     private static final AuthenticationExecutionModel.Requirement[] REQUIREMENT_CHOICES = {
             AuthenticationExecutionModel.Requirement.REQUIRED,
@@ -27,22 +27,9 @@ public class IpAuthenticatorFactory extends ServerInfoAwareFactory implements Au
 
     private static final List<ProviderConfigProperty> CONFIG_PROPERTIES = ProviderConfigurationBuilder.create()
             .property()
-            .name(IpAuthenticator.CONDITION_CONFIG_KEY)
-            .label("Condition")
-            .helpText("Condition under which the configured actions are executed.")
-            .type(ProviderConfigProperty.LIST_TYPE)
-            .options(
-                    IpAuthenticator.CONDITION_UNKNOWN_LOCATION,
-                    IpAuthenticator.CONDITION_ALWAYS,
-                    IpAuthenticator.CONDITION_NEVER
-            )
-            .defaultValue(IpAuthenticator.CONDITION_UNKNOWN_LOCATION)
-            .required(true)
-            .add()
-            .property()
             .name(IpAuthenticator.ACTION_CONFIG_KEY)
             .label("Action")
-            .helpText("Actions executed when the condition matches.")
+            .helpText("Actions executed when this step is reached inside a conditional flow.")
             .type(ProviderConfigProperty.MULTIVALUED_LIST_TYPE)
             .options(
                     IpAuthenticator.ACTION_LOG,
@@ -50,6 +37,27 @@ public class IpAuthenticatorFactory extends ServerInfoAwareFactory implements Au
             )
             .defaultValue(IpAuthenticator.ACTION_SEND_EMAIL)
             .required(true)
+            .add()
+            .property()
+            .name(IpAuthenticator.LOG_LABEL_CONFIG_KEY)
+            .label("Log label")
+            .helpText("Optional condition/reason label written to server logs and audit events when Log is enabled (defaults to the execution config alias).")
+            .type(ProviderConfigProperty.STRING_TYPE)
+            .defaultValue("")
+            .add()
+            .property()
+            .name(IpAuthenticator.EMAIL_TEMPLATE_CONFIG_KEY)
+            .label("Email template")
+            .helpText("Optional FreeMarker template filename in the email theme (defaults to login-from-new-ip.ftl).")
+            .type(ProviderConfigProperty.STRING_TYPE)
+            .defaultValue("")
+            .add()
+            .property()
+            .name(IpAuthenticator.EMAIL_SUBJECT_KEY_CONFIG_KEY)
+            .label("Email subject key")
+            .helpText("Optional message bundle key for the email subject (defaults to loginFromNewIpSubject).")
+            .type(ProviderConfigProperty.STRING_TYPE)
+            .defaultValue("")
             .add()
             .build();
 
@@ -80,7 +88,7 @@ public class IpAuthenticatorFactory extends ServerInfoAwareFactory implements Au
 
     @Override
     public String getHelpText() {
-        return "Analyses the user's IP address using IPinfo Lite geolocation and performs actions when the condition matches.";
+        return "Executes GeoAware actions (logging and/or alert email) when reached inside a conditional authentication flow.";
     }
 
     @Override

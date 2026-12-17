@@ -26,6 +26,13 @@ public class UnknownLocationConditionalAuthenticatorFactory extends ServerInfoAw
 
     private static final List<ProviderConfigProperty> CONFIG_PROPERTIES = ProviderConfigurationBuilder.create()
             .property()
+            .name(UnknownLocationConditionalAuthenticator.LOOKBACK_DAYS_CONFIG_KEY)
+            .label("Lookback days")
+            .helpText("Number of past days of login history to check for the country. Set to 0 to check the full configured retention period.")
+            .type(ProviderConfigProperty.STRING_TYPE)
+            .defaultValue(String.valueOf(UnknownLocationConditionalAuthenticator.DEFAULT_LOOKBACK_DAYS))
+            .add()
+            .property()
             .name(UnknownLocationConditionalAuthenticator.NEGATE_CONFIG_KEY)
             .label("Negate output")
             .helpText("Apply a logical NOT to the condition result.")

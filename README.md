@@ -18,8 +18,8 @@ Streamlined Keycloak extension targeting **Keycloak 26.8.x**, **MariaDB 10.11+**
   - Scheduled cleanup task removes expired login records (default 30 days / `720` hours) and prunes unreferenced `geoaware_user_agent` / `geoaware_asn` rows.
 - **Authenticators & Event Listener**:
   - `geoaware-login-tracker` (Event listener tracking `LOGIN` events with network classification & impossible travel detection)
-  - `geoaware-ip` (`Unknown location` / `Always` / `Never` condition; `Log` and `Notification email (IP)` actions)
-  - `geoaware-condition-unknown-location` (Conditional authenticator with optional `negate`)
+  - `geoaware-ip` (**GeoAware Action** — pure action execution for conditional flows: `Log` and `Notification email (IP)` with optional `Log label`, `Email template`, and `Email subject key`; exposes `${retention_days}` and `${lookback_days}` to FreeMarker email templates)
+  - `geoaware-condition-unknown-location` (Conditional authenticator with optional `lookbackDays` — `0` uses the full configured retention window — and `negate`)
   - `geoaware-condition-unknown-device` (Step-up MFA conditional authenticator matching browsers without a recognized, non-shared `GEOAWARE_DEVICE` cookie with prior clean login history)
   - `geoaware-condition-impossible-travel` (Step-up MFA conditional authenticator for impossible travel, with optional triggers on commercial VPN or hosting/VPS networks)
   - `geoaware-condition-country` (Step-up MFA conditional authenticator matching logins outside a configurable allowed-country list, e.g. `AT,DE,CH,SI,IT,HU,SK,CZ`)

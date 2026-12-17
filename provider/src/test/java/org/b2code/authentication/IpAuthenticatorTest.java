@@ -53,11 +53,10 @@ class IpAuthenticatorTest {
     @Mock private EventBuilder clonedEvent;
 
     @Test
-    void executesLogAndEmailActionsWhenUnknownLocationMatches() throws Exception {
+    void executesLogAndEmailActionsWithRetentionAndLookbackParams() throws Exception {
         AuthenticatorConfigModel cfgModel = new AuthenticatorConfigModel();
         cfgModel.setAlias("mybrowser user form GeoAware IP");
         cfgModel.setConfig(Map.of(
-                IpAuthenticator.CONDITION_CONFIG_KEY, IpAuthenticator.CONDITION_UNKNOWN_LOCATION,
                 IpAuthenticator.ACTION_CONFIG_KEY, "Log##Notification email (IP)"
         ));
 
@@ -83,6 +82,7 @@ class IpAuthenticatorTest {
         when(authSession.getClient()).thenReturn(client);
         when(client.getClientId()).thenReturn("test-client");
         when(authSession.getAuthNote(LocaleSelectorProvider.USER_REQUEST_LOCALE)).thenReturn("en");
+        when(authSession.getAuthNote(UnknownLocationConditionalAuthenticator.LOOKBACK_DAYS_AUTH_NOTE)).thenReturn("30");
 
         when(session.getContext()).thenReturn(kcContext);
         when(kcContext.getRequestHeaders()).thenReturn(headers);
@@ -94,7 +94,7 @@ class IpAuthenticatorTest {
         when(session.getProvider(DeviceRepresentationProvider.class)).thenReturn(deviceProvider);
         when(session.getProvider(EmailTemplateProvider.class)).thenReturn(emailTemplateProvider);
 
-        when(loginHistoryProvider.isUnknownLocation()).thenReturn(true);
+        when(loginHistoryProvider.getRetentionDays()).thenReturn(90);
         when(geoIpProvider.getIpInfo("193.170.1.5")).thenReturn(geoInfo);
         when(deviceProvider.deviceRepresentation()).thenReturn(device);
 
@@ -110,14 +110,15 @@ class IpAuthenticatorTest {
 
         new IpAuthenticator(session).authenticate(flowContext);
 
-        // Verify LogAction emitted SEND_VERIFY_EMAIL event
+        // Verify LogAction emitted SEND_VERIFY_EMAIL event with default alias as condition label
         verify(clonedEvent).event(EventType.SEND_VERIFY_EMAIL);
+        verify(clonedEvent).detail("condition", "mybrowser user form GeoAware IP");
         verify(clonedEvent).detail("country_code", "AT");
         verify(clonedEvent).detail("asn", "AS1205");
         verify(clonedEvent).detail("userAgent", "Mozilla/5.0 StudoBrowser/5.0");
         verify(clonedEvent).success();
 
-        // Verify EmailHelper sent template with all variables required by opt/email/login-from-new-ip.ftl
+        // Verify EmailHelper sent template with all variables including retention_days & lookback_days
         @SuppressWarnings("unchecked")
         ArgumentCaptor<Map<String, Object>> paramsCaptor = ArgumentCaptor.forClass(Map.class);
         verify(emailTemplateProvider).send(
@@ -136,6 +137,8 @@ class IpAuthenticatorTest {
         assertEquals("Windows 10", params.get("os"));
         assertEquals("Mozilla/5.0 StudoBrowser/5.0", params.get("userAgent"));
         assertEquals("193.170.1.5", params.get("ip"));
+        assertEquals(90, params.get("retention_days"));
+        assertEquals(30, params.get("lookback_days"));
         assertNotNull(params.get("date"));
 
         // Locale note must be stripped during send and restored afterward, and emailSent markers set
@@ -147,30 +150,85 @@ class IpAuthenticatorTest {
     }
 
     @Test
-    void doesNothingWhenLocationIsKnown() {
+    void supportsCustomLogLabelTemplateAndFallsBackToRetentionDays() throws Exception {
         AuthenticatorConfigModel cfgModel = new AuthenticatorConfigModel();
         cfgModel.setConfig(Map.of(
-                IpAuthenticator.CONDITION_CONFIG_KEY, IpAuthenticator.CONDITION_UNKNOWN_LOCATION,
-                IpAuthenticator.ACTION_CONFIG_KEY, "Log##Notification email (IP)"
+                IpAuthenticator.ACTION_CONFIG_KEY, "Log##Notification email (IP)",
+                IpAuthenticator.LOG_LABEL_CONFIG_KEY, "Impossible travel",
+                IpAuthenticator.EMAIL_TEMPLATE_CONFIG_KEY, "impossible-travel.ftl",
+                IpAuthenticator.EMAIL_SUBJECT_KEY_CONFIG_KEY, "impossibleTravelSubject"
         ));
 
+        GeoIpInfo geoInfo = new GeoIpInfo("193.170.1.5", "US", "United States", 1205L, "example.com", "Example");
         when(flowContext.getAuthenticatorConfig()).thenReturn(cfgModel);
+        when(flowContext.getConnection()).thenReturn(connection);
+        when(flowContext.getUser()).thenReturn(user);
+        when(flowContext.getRealm()).thenReturn(realm);
+        when(flowContext.getAuthenticationSession()).thenReturn(authSession);
+        when(flowContext.getEvent()).thenReturn(originalEvent);
+        when(connection.getRemoteAddr()).thenReturn("193.170.1.5");
+        when(user.getUsername()).thenReturn("jdoe");
+        when(user.getId()).thenReturn("user-1");
+        when(user.getEmail()).thenReturn("jdoe@uni-graz.at");
+        when(realm.getName()).thenReturn("UniGraz");
+        when(authSession.getClient()).thenReturn(client);
+        when(client.getClientId()).thenReturn("test-client");
+
+        when(session.getContext()).thenReturn(kcContext);
+        when(kcContext.getRequestHeaders()).thenReturn(headers);
+        when(kcContext.getAuthenticationSession()).thenReturn(authSession);
         when(session.getProvider(LoginHistoryProvider.class)).thenReturn(loginHistoryProvider);
-        when(loginHistoryProvider.isUnknownLocation()).thenReturn(false);
+        when(session.getProvider(GeoIpProvider.class)).thenReturn(geoIpProvider);
+        when(session.getProvider(DeviceRepresentationProvider.class)).thenReturn(deviceProvider);
+        when(session.getProvider(EmailTemplateProvider.class)).thenReturn(emailTemplateProvider);
+
+        when(loginHistoryProvider.getRetentionDays()).thenReturn(90);
+        when(geoIpProvider.getIpInfo("193.170.1.5")).thenReturn(geoInfo);
+        when(originalEvent.clone()).thenReturn(clonedEvent);
+        when(clonedEvent.event(any())).thenReturn(clonedEvent);
+        when(clonedEvent.user(any(UserModel.class))).thenReturn(clonedEvent);
+        when(clonedEvent.ipAddress(anyString())).thenReturn(clonedEvent);
+        when(clonedEvent.detail(anyString(), anyString())).thenReturn(clonedEvent);
+        when(emailTemplateProvider.setRealm(realm)).thenReturn(emailTemplateProvider);
+        when(emailTemplateProvider.setUser(user)).thenReturn(emailTemplateProvider);
+        when(emailTemplateProvider.setAuthenticationSession(authSession)).thenReturn(emailTemplateProvider);
 
         new IpAuthenticator(session).authenticate(flowContext);
 
-        verifyNoInteractions(emailTemplateProvider, geoIpProvider);
+        verify(clonedEvent).detail("condition", "Impossible travel");
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Map<String, Object>> paramsCaptor = ArgumentCaptor.forClass(Map.class);
+        verify(emailTemplateProvider).send(
+                eq("impossibleTravelSubject"),
+                eq(List.of()),
+                eq("impossible-travel.ftl"),
+                paramsCaptor.capture()
+        );
+        assertEquals(90, paramsCaptor.getValue().get("retention_days"));
+        assertEquals(90, paramsCaptor.getValue().get("lookback_days"));
         verify(flowContext).success();
     }
 
     @Test
-    void conditionalAuthenticatorSupportsNegation() {
+    void conditionalAuthenticatorSupportsLookbackDaysAuthNoteAndNegation() {
         when(flowContext.getSession()).thenReturn(session);
+        when(flowContext.getAuthenticationSession()).thenReturn(authSession);
         when(session.getProvider(LoginHistoryProvider.class)).thenReturn(loginHistoryProvider);
-        when(loginHistoryProvider.isUnknownLocation()).thenReturn(true);
+        when(loginHistoryProvider.isUnknownLocation(0)).thenReturn(true);
+        when(loginHistoryProvider.getRetentionDays()).thenReturn(90);
 
         assertTrue(UnknownLocationConditionalAuthenticator.SINGLETON.matchCondition(flowContext));
+        verify(authSession).setAuthNote(UnknownLocationConditionalAuthenticator.LOOKBACK_DAYS_AUTH_NOTE, "90");
+
+        AuthenticatorConfigModel lookbackCfg = new AuthenticatorConfigModel();
+        lookbackCfg.setConfig(Map.of(UnknownLocationConditionalAuthenticator.LOOKBACK_DAYS_CONFIG_KEY, "30"));
+        when(flowContext.getAuthenticatorConfig()).thenReturn(lookbackCfg);
+        when(loginHistoryProvider.isUnknownLocation(30)).thenReturn(true);
+
+        assertTrue(UnknownLocationConditionalAuthenticator.SINGLETON.matchCondition(flowContext));
+        verify(loginHistoryProvider).isUnknownLocation(30);
+        verify(authSession).setAuthNote(UnknownLocationConditionalAuthenticator.LOOKBACK_DAYS_AUTH_NOTE, "30");
 
         AuthenticatorConfigModel negated = new AuthenticatorConfigModel();
         negated.setConfig(Map.of(UnknownLocationConditionalAuthenticator.NEGATE_CONFIG_KEY, "true"));

@@ -168,13 +168,36 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
 
     @Override
     public boolean hasCountryBeenUsed(String userId, String countryCode) {
-        if (userId == null || countryCode == null || countryCode.isBlank()) {
+        return hasCountryBeenUsedSince(userId, countryCode, null);
+    }
+
+    @Override
+    public boolean hasCountryBeenUsedSince(String userId, String countryCode, Instant since) {
+        if (userId == null || userId.isBlank() || countryCode == null || countryCode.isBlank()) {
             return false;
         }
-        Boolean result = em()
-                .createNamedQuery(LoginRecordEntity.Q_HAS_COUNTRY, Boolean.class)
-                .setParameter("userId", userId)
-                .setParameter("countryCode", countryCode.trim().toUpperCase(Locale.ROOT))
+        String trimmedUserId = userId.trim();
+        String normalizedCountry = countryCode.trim().toUpperCase(Locale.ROOT);
+        if (since == null) {
+            Boolean result = em()
+                    .createNamedQuery(LoginRecordEntity.Q_HAS_COUNTRY, Boolean.class)
+                    .setParameter("userId", trimmedUserId)
+                    .setParameter("countryCode", normalizedCountry)
+                    .setHint(AvailableHints.HINT_READ_ONLY, true)
+                    .getSingleResult();
+            return Boolean.TRUE.equals(result);
+        }
+        Boolean result = em().createQuery(
+                        "SELECT CASE WHEN EXISTS ("
+                                + "SELECT 1 FROM LoginRecordEntity r "
+                                + "WHERE r.userId = :userId "
+                                + "AND r.countryCode = :countryCode "
+                                + "AND r.time >= :since"
+                                + ") THEN true ELSE false END",
+                        Boolean.class)
+                .setParameter("userId", trimmedUserId)
+                .setParameter("countryCode", normalizedCountry)
+                .setParameter("since", since)
                 .setHint(AvailableHints.HINT_READ_ONLY, true)
                 .getSingleResult();
         return Boolean.TRUE.equals(result);

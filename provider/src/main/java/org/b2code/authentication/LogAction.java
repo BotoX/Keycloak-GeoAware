@@ -29,9 +29,11 @@ public final class LogAction {
 
     public static void execute(KeycloakSession session, AuthenticationFlowContext context, String conditionLabel) {
         AuthenticatorConfigModel configModel = context.getAuthenticatorConfig();
-        String authenticatorName = configModel != null
-                ? Objects.requireNonNullElse(configModel.getAlias(), configModel.getId())
-                : IpAuthenticatorFactory.PROVIDER_ID;
+        String authenticatorName = configModel != null && configModel.getAlias() != null && !configModel.getAlias().isBlank()
+                ? configModel.getAlias()
+                : (configModel != null && configModel.getId() != null
+                        ? configModel.getId()
+                        : IpAuthenticatorFactory.PROVIDER_ID);
         UserModel user = context.getUser();
         String ip = context.getConnection().getRemoteAddr();
 

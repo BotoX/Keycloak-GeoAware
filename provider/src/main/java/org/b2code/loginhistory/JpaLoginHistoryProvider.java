@@ -44,22 +44,33 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
     private final GeoIpProvider geoIpProvider;
     private final LoginRecordRepository loginRecordRepository;
     private final NetworkIntelProvider networkIntelProvider;
+    private final int retentionHours;
     private final int deviceCookieDays;
     private final SharedDevicePolicy sharedDevicePolicy;
 
     public JpaLoginHistoryProvider(KeycloakSession session) {
-        this(session, DeviceCookieHelper.DEFAULT_COOKIE_DAYS, SharedDevicePolicy.DEFAULT);
+        this(session, 24 * 30, DeviceCookieHelper.DEFAULT_COOKIE_DAYS, SharedDevicePolicy.DEFAULT);
     }
 
     public JpaLoginHistoryProvider(KeycloakSession session, int deviceCookieDays, int sharedDeviceUserThreshold) {
-        this(session, deviceCookieDays, new SharedDevicePolicy(sharedDeviceUserThreshold, null, java.util.Set.of(), null));
+        this(session, 24 * 30, deviceCookieDays, new SharedDevicePolicy(sharedDeviceUserThreshold, null, java.util.Set.of(), null));
     }
 
     public JpaLoginHistoryProvider(KeycloakSession session, int deviceCookieDays, SharedDevicePolicy sharedDevicePolicy) {
+        this(session, 24 * 30, deviceCookieDays, sharedDevicePolicy);
+    }
+
+    public JpaLoginHistoryProvider(
+            KeycloakSession session,
+            int retentionHours,
+            int deviceCookieDays,
+            SharedDevicePolicy sharedDevicePolicy
+    ) {
         this.session = session;
         this.geoIpProvider = session.getProvider(GeoIpProvider.class);
         this.loginRecordRepository = session.getProvider(LoginRecordRepository.class);
         this.networkIntelProvider = session.getProvider(NetworkIntelProvider.class);
+        this.retentionHours = retentionHours;
         this.deviceCookieDays = deviceCookieDays;
         this.sharedDevicePolicy = sharedDevicePolicy != null ? sharedDevicePolicy : SharedDevicePolicy.DEFAULT;
         checkEventListenerConfigured();
@@ -234,7 +245,7 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
     }
 
     @Override
-    public boolean isUnknownLocation() {
+    public boolean isUnknownLocation(int lookbackDays) {
         String userId = getAuthenticatedUserId();
         if (userId == null) {
             return false;
@@ -243,7 +254,16 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
         if (geoIpInfo == null || geoIpInfo.countryCode() == null || geoIpInfo.countryCode().isBlank()) {
             return false;
         }
+        if (lookbackDays > 0) {
+            Instant since = Instant.ofEpochMilli(Time.currentTimeMillis()).minus(Duration.ofDays(lookbackDays));
+            return !loginRecordRepository.hasCountryBeenUsedSince(userId, geoIpInfo.countryCode(), since);
+        }
         return !loginRecordRepository.hasCountryBeenUsed(userId, geoIpInfo.countryCode());
+    }
+
+    @Override
+    public int getRetentionHours() {
+        return retentionHours;
     }
 
     @Override

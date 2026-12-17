@@ -34,16 +34,47 @@ public final class EmailHelper {
             UserModel user,
             RealmModel realm
     ) {
+        return sendNewIpEmail(geoIpInfo, device, session, user, realm, SUBJECT_KEY, TEMPLATE_NAME, 30, 30);
+    }
+
+    public static boolean sendNewIpEmail(
+            GeoIpInfo geoIpInfo,
+            DeviceRepresentation device,
+            KeycloakSession session,
+            UserModel user,
+            RealmModel realm,
+            String subjectKey,
+            String templateName,
+            int retentionDays,
+            int lookbackDays
+    ) {
         if (user == null || user.getEmail() == null || user.getEmail().isBlank()) {
             log.debugf("Skipping new-login email because user has no email address");
             return false;
         }
 
-        Map<String, Object> params = buildParams(geoIpInfo, device, RequestUserAgentHelper.extract(session));
-        return send(session, user, realm, params);
+        String effectiveSubject = subjectKey != null && !subjectKey.isBlank() ? subjectKey.trim() : SUBJECT_KEY;
+        String effectiveTemplate = templateName != null && !templateName.isBlank() ? templateName.trim() : TEMPLATE_NAME;
+        Map<String, Object> params = buildParams(
+                geoIpInfo,
+                device,
+                RequestUserAgentHelper.extract(session),
+                retentionDays,
+                lookbackDays);
+        return send(session, user, realm, effectiveSubject, effectiveTemplate, params);
     }
 
     public static Map<String, Object> buildParams(GeoIpInfo geoIpInfo, DeviceRepresentation device, String rawUserAgent) {
+        return buildParams(geoIpInfo, device, rawUserAgent, 30, 30);
+    }
+
+    public static Map<String, Object> buildParams(
+            GeoIpInfo geoIpInfo,
+            DeviceRepresentation device,
+            String rawUserAgent,
+            int retentionDays,
+            int lookbackDays
+    ) {
         Map<String, Object> params = new HashMap<>();
         params.put("date", new Date(Time.currentTimeMillis()));
         params.put("ip", geoIpInfo != null && geoIpInfo.ip() != null ? geoIpInfo.ip() : "?");
@@ -63,11 +94,20 @@ public final class EmailHelper {
         params.put("browser", browser);
         params.put("os", os);
         params.put("userAgent", rawUserAgent != null ? rawUserAgent : "");
+        params.put("retention_days", Math.max(0, retentionDays));
+        params.put("lookback_days", lookbackDays > 0 ? lookbackDays : Math.max(0, retentionDays));
         return params;
     }
 
-    private static boolean send(KeycloakSession session, UserModel user, RealmModel realm, Map<String, Object> params) {
-        log.debugf("Sending GeoAware alert email to %s", user.getEmail());
+    private static boolean send(
+            KeycloakSession session,
+            UserModel user,
+            RealmModel realm,
+            String subjectKey,
+            String templateName,
+            Map<String, Object> params
+    ) {
+        log.debugf("Sending GeoAware alert email (%s) to %s", templateName, user.getEmail());
         AuthenticationSessionModel authSession = session.getContext().getAuthenticationSession();
         String userRequestLocale = authSession != null
                 ? authSession.getAuthNote(LocaleSelectorProvider.USER_REQUEST_LOCALE)
@@ -80,7 +120,7 @@ public final class EmailHelper {
                     .setRealm(realm)
                     .setUser(user)
                     .setAuthenticationSession(authSession);
-            emailProvider.send(SUBJECT_KEY, Collections.emptyList(), TEMPLATE_NAME, params);
+            emailProvider.send(subjectKey, Collections.emptyList(), templateName, params);
             return true;
         } catch (EmailException e) {
             log.error("Failed to send GeoAware alert email. Please check realm email settings.", e);

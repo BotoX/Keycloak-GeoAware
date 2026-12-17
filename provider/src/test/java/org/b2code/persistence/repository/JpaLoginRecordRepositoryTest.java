@@ -756,6 +756,18 @@ class JpaLoginRecordRepositoryTest {
         assertEquals(2L, ignoredCount, "user-mail (ignored federation) and user-local (ignored attribute) must be marked ignored");
     }
 
+    @Test
+    void hasCountryBeenUsedSinceRespectsCutoffTimestamp() {
+        Instant now = Instant.parse("2026-12-17T12:00:00Z");
+        GeoIpInfo seGeo = new GeoIpInfo("89.47.191.6", "SE", "Sweden", 1653L, "sunet.se", "SUNET");
+
+        inTx(() -> repository.recordLogin("user-1", now.minus(45, ChronoUnit.DAYS), seGeo, null, "Mozilla/5.0", false));
+
+        assertTrue(repository.hasCountryBeenUsed("user-1", "SE"));
+        assertTrue(repository.hasCountryBeenUsedSince("user-1", "SE", now.minus(90, ChronoUnit.DAYS)));
+        assertFalse(repository.hasCountryBeenUsedSince("user-1", "SE", now.minus(30, ChronoUnit.DAYS)));
+    }
+
     private static DeviceRepresentation device(String os, String osVersion, String browser, String deviceType, boolean mobile) {
         DeviceRepresentation d = new DeviceRepresentation();
         d.setOs(os);

@@ -34,18 +34,20 @@ public class JpaLoginHistoryProviderFactory extends ServerInfoAwareFactory imple
     private static final String SHARED_DEVICE_IGNORED_ATTRIBUTE_PARAM = "sharedDeviceIgnoredAttribute";
 
     private Config.Scope config;
+    private int retentionHours = RETENTION_HOURS_DEFAULT;
     private int deviceCookieDays = DeviceCookieHelper.DEFAULT_COOKIE_DAYS;
     private SharedDevicePolicy sharedDevicePolicy = SharedDevicePolicy.DEFAULT;
 
     @Override
     public LoginHistoryProvider create(KeycloakSession session) {
-        return new JpaLoginHistoryProvider(session, deviceCookieDays, sharedDevicePolicy);
+        return new JpaLoginHistoryProvider(session, retentionHours, deviceCookieDays, sharedDevicePolicy);
     }
 
     @Override
     public void init(Config.Scope scope) {
         this.config = scope;
         if (scope != null) {
+            this.retentionHours = scope.getInt(RETENTION_HOURS_PARAM, RETENTION_HOURS_DEFAULT);
             this.deviceCookieDays = scope.getInt(DEVICE_COOKIE_DAYS_PARAM, DeviceCookieHelper.DEFAULT_COOKIE_DAYS);
             int threshold = scope.getInt(
                     SHARED_DEVICE_USER_THRESHOLD_PARAM,

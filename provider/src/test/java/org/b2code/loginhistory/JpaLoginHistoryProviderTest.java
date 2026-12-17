@@ -201,6 +201,32 @@ class JpaLoginHistoryProviderTest {
 
         assertFalse(provider.isUnknownLocation(), "Null/unmapped country must never trigger Unknown Location email storm");
         verify(txRepository, never()).hasCountryBeenUsed(any(), any());
+        verify(txRepository, never()).hasCountryBeenUsedSince(any(), any(), any());
+    }
+
+    @Test
+    void isUnknownLocationRespectsLookbackDaysAndRetentionDays() {
+        KeycloakContext ctx = outerSession.getContext();
+        org.keycloak.sessions.AuthenticationSessionModel authSession = mock(org.keycloak.sessions.AuthenticationSessionModel.class);
+        org.keycloak.models.UserModel user = mock(org.keycloak.models.UserModel.class);
+        org.keycloak.common.ClientConnection conn = mock(org.keycloak.common.ClientConnection.class);
+        when(ctx.getAuthenticationSession()).thenReturn(authSession);
+        when(authSession.getAuthenticatedUser()).thenReturn(user);
+        when(user.getId()).thenReturn("user-1");
+        when(ctx.getConnection()).thenReturn(conn);
+        when(conn.getRemoteAddr()).thenReturn("89.47.191.6");
+
+        JpaLoginHistoryProvider ninetyDayProvider = new JpaLoginHistoryProvider(
+                outerSession, 2160, DeviceCookieHelper.DEFAULT_COOKIE_DAYS, SharedDevicePolicy.DEFAULT);
+        assertEquals(2160, ninetyDayProvider.getRetentionHours());
+        assertEquals(90, ninetyDayProvider.getRetentionDays());
+
+        when(txRepository.hasCountryBeenUsed("user-1", "SE")).thenReturn(true);
+        assertFalse(ninetyDayProvider.isUnknownLocation(0));
+
+        when(txRepository.hasCountryBeenUsedSince(eq("user-1"), eq("SE"), any(Instant.class))).thenReturn(false);
+        assertTrue(ninetyDayProvider.isUnknownLocation(30));
+        verify(txRepository).hasCountryBeenUsedSince(eq("user-1"), eq("SE"), any(Instant.class));
     }
 
     @Test

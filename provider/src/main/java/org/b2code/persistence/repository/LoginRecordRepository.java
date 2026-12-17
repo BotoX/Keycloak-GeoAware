@@ -52,6 +52,14 @@ public interface LoginRecordRepository extends Provider {
     boolean hasCountryBeenUsed(String userId, String countryCode);
 
     /**
+     * Returns true when the user has logged in from {@code countryCode} at or after {@code since}.
+     * When {@code since} is {@code null}, checks the entire retained login history.
+     */
+    default boolean hasCountryBeenUsedSince(String userId, String countryCode, Instant since) {
+        return hasCountryBeenUsed(userId, countryCode);
+    }
+
+    /**
      * Returns true when the user has at least one clean ({@code RISK_FLAGS = 0}) login
      * in {@code countryCode} strictly before {@code beforeTime}. Used to recognize
      * familiar home-roaming/travel countries without trusting recent suspicious logins.
