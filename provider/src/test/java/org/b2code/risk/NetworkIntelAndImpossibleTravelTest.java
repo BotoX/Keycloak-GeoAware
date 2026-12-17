@@ -429,6 +429,123 @@ class NetworkIntelAndImpossibleTravelTest {
                 atHosting, now, intel.classify(atHosting), fpLaptop, List.of(prevUs), intel, policy, cc -> false).impossibleTravel());
     }
 
+    @Test
+    void cryptographicDeviceCookieBeatsFrozenUaCollisionsSurvivesBrowserUpdatesAndBlocksSharedDevices(@TempDir Path tempDir) {
+        FileNetworkIntelProviderFactory factory = new FileNetworkIntelProviderFactory();
+        factory.init(mockScope(Map.of(
+                "dataPath", tempDir.toString(),
+                "ignoredTargetCountries", "AT"
+        )));
+        NetworkIntelProvider intel = factory.create(null);
+        ImpossibleTravelPolicy policy = intel.getImpossibleTravelPolicy();
+        Instant now = Instant.parse("2026-12-17T12:00:00Z");
+
+        byte[] devVictim = org.b2code.loginhistory.DeviceCookieHelper.parseHex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        byte[] devAttacker = org.b2code.loginhistory.DeviceCookieHelper.parseHex("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        byte[] devKiosk = org.b2code.loginhistory.DeviceCookieHelper.parseHex("cccccccccccccccccccccccccccccccc");
+
+        String frozenChrome130 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0";
+        String frozenChrome131 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0";
+        UserAgentEntity ua130 = UserAgentEntity.from(frozenChrome130, null);
+
+        // Previous login in AT with victim's browser cookie
+        LoginRecordEntity prevAtWithCookie = LoginRecordEntity.builder()
+                .id(101L)
+                .userId("user-1")
+                .time(now.minus(20, ChronoUnit.MINUTES))
+                .ipAddress("80.109.10.5")
+                .countryCode("AT")
+                .userAgent(ua130)
+                .deviceId(devVictim)
+                .riskFlags(RiskFlags.NONE)
+                .build();
+
+        // 1. Frozen-UA collision killed: attacker in GB (unfamiliar, ~830 km < 1500 km) uses IDENTICAL frozen
+        //    Windows+Chrome UA but NO cookie (or a different cookie) => sameDevice MUST be false => FLAGGED!
+        GeoIpInfo gbRes = new GeoIpInfo("81.2.69.142", "GB", "United Kingdom", 2856L, "bt.com", "BT");
+        DeviceFingerprint attackerNoCookie = DeviceFingerprint.from(frozenChrome130, null, null, false);
+        DeviceFingerprint attackerOtherCookie = DeviceFingerprint.from(frozenChrome130, null, devAttacker, false);
+
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                gbRes, now, intel.classify(gbRes), attackerNoCookie, List.of(prevAtWithCookie), intel, policy,
+                cc -> false, (asn, cc) -> false, () -> false).impossibleTravel(),
+                "Fresh browser without cookie must NOT match previous login with cookie even when frozen UA is identical");
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                gbRes, now, intel.classify(gbRes), attackerOtherCookie, List.of(prevAtWithCookie), intel, policy,
+                cc -> false, (asn, cc) -> false, () -> false).impossibleTravel(),
+                "Different device cookie must NOT match previous login even when frozen UA is identical");
+
+        // 2. Survives browser version update: victim's Chrome updates 130 -> 131 with SAME cookie devVictim =>
+        //    sameDevice is TRUE => regional hop AT -> GB (< 1500 km) is suppressed!
+        DeviceFingerprint victimUpdatedBrowser = DeviceFingerprint.from(frozenChrome131, null, devVictim, false);
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                gbRes, now, intel.classify(gbRes), victimUpdatedBrowser, List.of(prevAtWithCookie), intel, policy,
+                cc -> false, (asn, cc) -> false, () -> false).impossibleTravel(),
+                "Matching personal device cookie must survive browser version upgrades");
+
+        // 3. Shared/kiosk PC never suppresses: even if devKiosk == devKiosk, sharedDevice=true forces sameDevice=false
+        LoginRecordEntity prevKiosk = LoginRecordEntity.builder()
+                .id(102L)
+                .userId("user-1")
+                .time(now.minus(20, ChronoUnit.MINUTES))
+                .ipAddress("80.109.10.5")
+                .countryCode("AT")
+                .userAgent(ua130)
+                .deviceId(devKiosk)
+                .riskFlags(RiskFlags.NONE)
+                .build();
+        DeviceFingerprint sharedKioskFp = DeviceFingerprint.from(frozenChrome130, null, devKiosk, true);
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                gbRes, now, intel.classify(gbRes), sharedKioskFp, List.of(prevKiosk), intel, policy,
+                cc -> false, (asn, cc) -> false, () -> true).impossibleTravel(),
+                "Shared/kiosk device must never be treated as a personal device");
+
+        // 4. Intercontinental familiar country (>= 3000 km):
+        //    - Known personal device cookie + non-hosting IP => SUPPRESSED even on a new residential ASN
+        //    - Hosting/VPS IP (infostealer replay from cloud) => STILL FLAGGED!
+        //    - Unfamiliar destination country (infostealer replay from residential proxy in new country) => STILL FLAGGED!
+        //    - Brand-new cookie (familiarDeviceLookup=false) + unfamiliar ASN => STILL FLAGGED!
+        GeoIpInfo usResNewAsn = new GeoIpInfo("73.15.20.1", "US", "United States", 7922L, "comcast.net", "Comcast");
+        GeoIpInfo usHosting = new GeoIpInfo("52.10.9.9", "US", "United States", 16509L, "amazonaws.com", "Amazon");
+        NetworkClassification hostingClass = new NetworkClassification(false, false, false, false, true);
+
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                usResNewAsn, now, NetworkClassification.NONE, victimUpdatedBrowser, List.of(prevAtWithCookie), intel, policy,
+                cc -> "US".equals(cc), (asn, cc) -> false, () -> true).impossibleTravel(),
+                "Known personal device cookie in familiar non-hosting country should suppress intercontinental false positive");
+
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                usHosting, now, hostingClass, victimUpdatedBrowser, List.of(prevAtWithCookie), intel, policy,
+                cc -> "US".equals(cc), (asn, cc) -> true, () -> true).impossibleTravel(),
+                "Hosting/VPS IP must STILL be flagged even with matching personal device cookie (infostealer protection)");
+
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                usResNewAsn, now, NetworkClassification.NONE, victimUpdatedBrowser, List.of(prevAtWithCookie), intel, policy,
+                cc -> false, (asn, cc) -> false, () -> true).impossibleTravel(),
+                "Unfamiliar intercontinental country must STILL be flagged even with matching personal cookie");
+
+        assertTrue(ImpossibleTravelDetector.evaluate(
+                usResNewAsn, now, NetworkClassification.NONE, victimUpdatedBrowser, List.of(prevAtWithCookie), intel, policy,
+                cc -> "US".equals(cc), (asn, cc) -> false, () -> false).impossibleTravel(),
+                "Cookie without >24h clean history must NOT suppress intercontinental jump on unfamiliar ASN");
+
+        // 5. Graceful migration fallback: previous row has deviceId == null (pre-upgrade) => falls back to UA_HASH
+        LoginRecordEntity prevLegacyNullCookie = LoginRecordEntity.builder()
+                .id(103L)
+                .userId("user-1")
+                .time(now.minus(20, ChronoUnit.MINUTES))
+                .ipAddress("80.109.10.5")
+                .countryCode("AT")
+                .userAgent(ua130)
+                .deviceId(null)
+                .riskFlags(RiskFlags.NONE)
+                .build();
+        assertFalse(ImpossibleTravelDetector.evaluate(
+                gbRes, now, NetworkClassification.NONE, attackerNoCookie, List.of(prevLegacyNullCookie), intel, policy,
+                cc -> false, (asn, cc) -> false, () -> false).impossibleTravel(),
+                "Pre-upgrade rows with NULL deviceId must fall back gracefully to UA hash matching");
+    }
+
     private static Config.Scope mockScope(Map<String, String> values) {
         Config.Scope scope = mock(Config.Scope.class);
         when(scope.get(anyString())).thenAnswer(inv -> values.get(inv.getArgument(0)));

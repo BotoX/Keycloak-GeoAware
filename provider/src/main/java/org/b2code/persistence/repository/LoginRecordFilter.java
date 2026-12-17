@@ -17,7 +17,8 @@ public record LoginRecordFilter(
         Instant dateTo,
         String search,
         Boolean emailSent,
-        Integer riskFlagMask
+        Integer riskFlagMask,
+        byte[] deviceId
 ) {
     /** Sentinel value for {@link #federationId()} matching local (non-federated) users. */
     public static final String LOCAL_FEDERATION = "__LOCAL__";

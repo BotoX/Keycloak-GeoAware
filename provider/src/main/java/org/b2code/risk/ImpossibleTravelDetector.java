@@ -9,6 +9,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.BiPredicate;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
 /**
@@ -84,6 +85,32 @@ public final class ImpossibleTravelDetector {
             Predicate<String> familiarCountryLookup,
             BiPredicate<Long, String> familiarAsnLookup
     ) {
+        return evaluate(
+                currentGeo,
+                currentTime,
+                currentClassification,
+                currentDevice,
+                recentLogins,
+                networkIntel,
+                policy,
+                familiarCountryLookup,
+                familiarAsnLookup,
+                null
+        );
+    }
+
+    public static DetectionResult evaluate(
+            GeoIpInfo currentGeo,
+            Instant currentTime,
+            NetworkClassification currentClassification,
+            DeviceFingerprint currentDevice,
+            List<LoginRecordEntity> recentLogins,
+            NetworkIntelProvider networkIntel,
+            ImpossibleTravelPolicy policy,
+            Predicate<String> familiarCountryLookup,
+            BiPredicate<Long, String> familiarAsnLookup,
+            BooleanSupplier familiarDeviceLookup
+    ) {
         if (currentGeo == null || currentTime == null || recentLogins == null || recentLogins.isEmpty()) {
             return DetectionResult.NONE;
         }
@@ -118,6 +145,7 @@ public final class ImpossibleTravelDetector {
 
         Boolean familiarCache = null;
         Boolean familiarAsnCache = null;
+        Boolean familiarDeviceCache = null;
         Long currentAsn = currentGeo.asn();
         Set<String> suppressedFromCountries = null;
 
@@ -169,8 +197,9 @@ public final class ImpossibleTravelDetector {
             }
 
             // Context-aware suppression (#2a historical familiarity + #2b device match).
-            // Never suppress hosting/VPS/datacenter jumps using familiarity or User-Agent matching.
-            boolean sameDevice = currentDevice != null && currentDevice.matches(prev.getUserAgent());
+            // Never suppress hosting/VPS/datacenter jumps using familiarity or device/User-Agent matching.
+            boolean sameDevice = currentDevice != null && currentDevice.matchesRecord(prev);
+            boolean cryptoSameDevice = currentDevice != null && currentDevice.matchesCryptographically(prev);
 
             if (familiarCache == null) {
                 familiarCache = effectivePolicy.familiarCountryMinAgeHours() > 0
@@ -183,15 +212,30 @@ public final class ImpossibleTravelDetector {
                 if (familiar) {
                     // Regional familiarity suppresses roaming noise (< familiarDiffDeviceMinDistanceKm).
                     // Intercontinental jumps (>= 3000 km) are NOT suppressed solely on country + UA equality
-                    // because modern frozen User-Agents collide across millions of users — UNLESS the user
-                    // also has clean history (>24h old) on this exact non-hosting, non-VPN ASN in this
-                    // country AND the device matches (e.g. home-routed roaming SIM or home university network).
+                    // because modern frozen User-Agents collide across millions of users — UNLESS:
+                    //   (a) the exact non-shared browser cookie matches AND has clean history (>24h old), OR
+                    //   (b) the user has clean history (>24h old) on this exact non-hosting, non-VPN ASN
+                    //       in this country AND the device matches.
                     if (distanceKm < 0.0 || distanceKm < effectivePolicy.familiarDiffDeviceMinDistanceKm()) {
                         if (suppressedFromCountries == null) {
                             suppressedFromCountries = new HashSet<>();
                         }
                         suppressedFromCountries.add(prevCountry);
                         continue;
+                    }
+                    if (cryptoSameDevice
+                            && effectivePolicy.familiarCountryMinAgeHours() > 0
+                            && familiarDeviceLookup != null) {
+                        if (familiarDeviceCache == null) {
+                            familiarDeviceCache = familiarDeviceLookup.getAsBoolean();
+                        }
+                        if (familiarDeviceCache) {
+                            if (suppressedFromCountries == null) {
+                                suppressedFromCountries = new HashSet<>();
+                            }
+                            suppressedFromCountries.add(prevCountry);
+                            continue;
+                        }
                     }
                     if (sameDevice
                             && currentAsn != null

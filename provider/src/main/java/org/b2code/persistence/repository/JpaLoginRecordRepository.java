@@ -16,29 +16,40 @@ import org.keycloak.representations.account.DeviceRepresentation;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Supplier;
 
 @JBossLog
 public class JpaLoginRecordRepository implements LoginRecordRepository {
 
-    static final int SMALL_FEDERATION_USER_LIMIT = 500;
+    static final int SMALL_USER_SCOPE_LIMIT = 500;
+    static final int MAX_REALM_PROBE_BATCH_SIZE = 1000;
     static final int CLEANUP_BATCH_SIZE = 10_000;
     private static final char LIKE_ESCAPE_CHAR = '!';
 
     private final Supplier<EntityManager> entityManagerSupplier;
+    private final int smallUserScopeLimit;
 
     public JpaLoginRecordRepository(KeycloakSession session) {
         this.entityManagerSupplier = () -> session.getProvider(JpaConnectionProvider.class).getEntityManager();
+        this.smallUserScopeLimit = SMALL_USER_SCOPE_LIMIT;
     }
 
-    // Package-private constructor for direct JPA/H2 unit testing
+    // Package-private constructors for direct JPA/H2 unit testing
     JpaLoginRecordRepository(EntityManager entityManager) {
+        this(entityManager, SMALL_USER_SCOPE_LIMIT);
+    }
+
+    JpaLoginRecordRepository(EntityManager entityManager, int smallUserScopeLimit) {
         this.entityManagerSupplier = () -> entityManager;
+        this.smallUserScopeLimit = Math.max(0, smallUserScopeLimit);
     }
 
     private EntityManager em() {
@@ -53,7 +64,8 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
             DeviceRepresentation device,
             String rawUserAgent,
             boolean emailSent,
-            int riskFlags
+            int riskFlags,
+            byte[] deviceId
     ) {
         AsnEntity asnEntity = geoIpInfo != null && geoIpInfo.asn() != null
                 ? resolveOrCreateAsn(geoIpInfo.asn(), geoIpInfo.asDomain(), geoIpInfo.asName())
@@ -69,6 +81,8 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
                 ? UserAgentEntity.truncate(geoIpInfo.ip(), 45)
                 : "";
 
+        byte[] normalizedDeviceId = (deviceId != null && deviceId.length == 16) ? deviceId.clone() : null;
+
         LoginRecordEntity record = LoginRecordEntity.builder()
                 .userId(userId)
                 .time(time != null ? time : Instant.ofEpochMilli(Time.currentTimeMillis()))
@@ -78,6 +92,7 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
                 .userAgent(uaEntity)
                 .emailSent(emailSent)
                 .riskFlags(Math.max(0, riskFlags))
+                .deviceId(normalizedDeviceId)
                 .build();
 
         em().persist(record);
@@ -207,6 +222,50 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
     }
 
     @Override
+    public boolean hasCleanDeviceHistoryBefore(String userId, byte[] deviceId, Instant beforeTime) {
+        if (userId == null || userId.isBlank() || deviceId == null || deviceId.length != 16) {
+            return false;
+        }
+        String jpql = beforeTime != null
+                ? "SELECT CASE WHEN EXISTS ("
+                        + "SELECT 1 FROM LoginRecordEntity r "
+                        + "WHERE r.deviceId = :deviceId "
+                        + "AND r.userId = :userId "
+                        + "AND r.time < :beforeTime "
+                        + "AND r.riskFlags = 0"
+                        + ") THEN true ELSE false END"
+                : "SELECT CASE WHEN EXISTS ("
+                        + "SELECT 1 FROM LoginRecordEntity r "
+                        + "WHERE r.deviceId = :deviceId "
+                        + "AND r.userId = :userId "
+                        + "AND r.riskFlags = 0"
+                        + ") THEN true ELSE false END";
+        TypedQuery<Boolean> query = em().createQuery(jpql, Boolean.class)
+                .setParameter("deviceId", deviceId)
+                .setParameter("userId", userId.trim())
+                .setHint(AvailableHints.HINT_READ_ONLY, true);
+        if (beforeTime != null) {
+            query.setParameter("beforeTime", beforeTime);
+        }
+        return Boolean.TRUE.equals(query.getSingleResult());
+    }
+
+    @Override
+    public int countDistinctUsersForDevice(byte[] deviceId, int maxToCount) {
+        if (deviceId == null || deviceId.length != 16 || maxToCount <= 0) {
+            return 0;
+        }
+        List<String> users = em().createQuery(
+                        "SELECT DISTINCT r.userId FROM LoginRecordEntity r WHERE r.deviceId = :deviceId",
+                        String.class)
+                .setParameter("deviceId", deviceId)
+                .setMaxResults(maxToCount)
+                .setHint(AvailableHints.HINT_READ_ONLY, true)
+                .getResultList();
+        return users.size();
+    }
+
+    @Override
     public List<LoginRecordEntity> findRecentLogins(String userId, Instant since, int maxResults) {
         if (userId == null || userId.isBlank() || since == null || maxResults <= 0) {
             return List.of();
@@ -301,19 +360,30 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
             int firstResult,
             int maxResults
     ) {
-        List<String> smallFederationUserIds = resolveSmallFederationUserIdsIfApplicable(filter);
-        if (smallFederationUserIds != null && smallFederationUserIds.isEmpty()) {
+        List<String> smallScopeUserIds = resolveSmallUserScopeIdsIfApplicable(filter);
+        if (smallScopeUserIds != null && smallScopeUserIds.isEmpty()) {
             return List.of();
         }
 
-        Map<String, Object> params = new HashMap<>();
-        boolean joinRealmUser = needsRealmUserJoin(filter, smallFederationUserIds);
-        StringBuilder jpql = new StringBuilder("SELECT r FROM LoginRecordEntity r");
-        if (joinRealmUser) {
-            jpql.append(" INNER JOIN UserEntity u ON u.id = r.userId");
+        if (needsRealmUserJoin(filter, smallScopeUserIds)) {
+            return queryFilteredWithRealmVerification(filter, cursorTime, cursorId, firstResult, maxResults);
         }
-        jpql.append(" LEFT JOIN FETCH r.asn a LEFT JOIN FETCH r.userAgent ua WHERE 1=1");
-        appendFilters(jpql, params, filter, joinRealmUser, smallFederationUserIds);
+
+        return executeLoginRecordQuery(filter, smallScopeUserIds, cursorTime, cursorId, firstResult, maxResults);
+    }
+
+    private List<LoginRecordEntity> executeLoginRecordQuery(
+            LoginRecordFilter filter,
+            List<String> scopedUserIds,
+            Instant cursorTime,
+            Long cursorId,
+            int firstResult,
+            int maxResults
+    ) {
+        Map<String, Object> params = new HashMap<>();
+        StringBuilder jpql = new StringBuilder(
+                "SELECT r FROM LoginRecordEntity r LEFT JOIN FETCH r.asn a LEFT JOIN FETCH r.userAgent ua WHERE 1=1");
+        appendFilters(jpql, params, filter, false, scopedUserIds);
         if (cursorTime != null && cursorId != null) {
             jpql.append(" AND (r.time < :cursorTime OR (r.time = :cursorTime AND r.id < :cursorId))");
             params.put("cursorTime", cursorTime);
@@ -334,15 +404,136 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
         return query.getResultList();
     }
 
+    /**
+     * Drives newest-first directly from geoaware_login (without joining USER_ENTITY) so MariaDB/MySQL
+     * always uses idx_geoaware_login_time (or the active login index) instead of driving from
+     * USER_ENTITY.REALM_ID and filesorting millions of rows. Each fetched batch's distinct userIds
+     * are verified against USER_ENTITY via primary-key IN lookup.
+     */
+    private List<LoginRecordEntity> queryFilteredWithRealmVerification(
+            LoginRecordFilter filter,
+            Instant cursorTime,
+            Long cursorId,
+            int firstResult,
+            int maxResults
+    ) {
+        int targetOffset = Math.max(0, firstResult);
+        int targetLimit = maxResults > 0 ? maxResults : Integer.MAX_VALUE;
+        List<LoginRecordEntity> results = maxResults > 0 ? new ArrayList<>(maxResults) : new ArrayList<>();
+        Set<String> matchedUserIds = new HashSet<>();
+        Set<String> rejectedUserIds = new HashSet<>();
+
+        Instant batchCursorTime = cursorTime;
+        Long batchCursorId = cursorId;
+        int skipped = 0;
+        int prevBatchSize = 0;
+
+        while (results.size() < targetLimit) {
+            int remainingToSkip = targetOffset - skipped;
+            int remainingToCollect = targetLimit == Integer.MAX_VALUE
+                    ? MAX_REALM_PROBE_BATCH_SIZE
+                    : targetLimit - results.size();
+            int remainingNeeded = (int) Math.min(
+                    MAX_REALM_PROBE_BATCH_SIZE,
+                    Math.max(1L, (long) remainingToSkip + remainingToCollect));
+            int batchSize = prevBatchSize == 0
+                    ? remainingNeeded
+                    : Math.min(MAX_REALM_PROBE_BATCH_SIZE, Math.max(remainingNeeded, prevBatchSize * 2));
+            prevBatchSize = batchSize;
+
+            List<LoginRecordEntity> candidates = executeLoginRecordQuery(
+                    filter, null, batchCursorTime, batchCursorId, 0, batchSize);
+            if (candidates.isEmpty()) {
+                break;
+            }
+
+            verifyUsersInScope(candidates, filter, matchedUserIds, rejectedUserIds);
+
+            for (LoginRecordEntity candidate : candidates) {
+                if (!matchedUserIds.contains(candidate.getUserId())) {
+                    continue;
+                }
+                if (skipped < targetOffset) {
+                    skipped++;
+                } else {
+                    results.add(candidate);
+                    if (results.size() >= targetLimit) {
+                        break;
+                    }
+                }
+            }
+
+            if (candidates.size() < batchSize) {
+                break;
+            }
+            LoginRecordEntity last = candidates.getLast();
+            batchCursorTime = last.getTime();
+            batchCursorId = last.getId();
+        }
+
+        return results;
+    }
+
+    private void verifyUsersInScope(
+            List<LoginRecordEntity> candidates,
+            LoginRecordFilter filter,
+            Set<String> matchedUserIds,
+            Set<String> rejectedUserIds
+    ) {
+        List<String> unknownUserIds = new ArrayList<>();
+        Set<String> seenUnknown = new HashSet<>();
+        for (LoginRecordEntity candidate : candidates) {
+            String uid = candidate.getUserId();
+            if (uid != null
+                    && !matchedUserIds.contains(uid)
+                    && !rejectedUserIds.contains(uid)
+                    && seenUnknown.add(uid)) {
+                unknownUserIds.add(uid);
+            }
+        }
+        if (unknownUserIds.isEmpty()) {
+            return;
+        }
+
+        String realmId = filter.realmId().trim();
+        String fed = hasText(filter.federationId()) ? filter.federationId().trim() : null;
+        boolean localOnly = LoginRecordFilter.LOCAL_FEDERATION.equals(fed);
+
+        String jpql;
+        if (fed == null) {
+            jpql = "SELECT u.id FROM UserEntity u WHERE u.id IN :userIds AND u.realmId = :realmId";
+        } else if (localOnly) {
+            jpql = "SELECT u.id FROM UserEntity u WHERE u.id IN :userIds AND u.realmId = :realmId AND u.federationLink IS NULL";
+        } else {
+            jpql = "SELECT u.id FROM UserEntity u WHERE u.id IN :userIds AND u.realmId = :realmId AND u.federationLink = :federationId";
+        }
+
+        TypedQuery<String> query = em().createQuery(jpql, String.class)
+                .setParameter("userIds", unknownUserIds)
+                .setParameter("realmId", realmId)
+                .setHint(AvailableHints.HINT_READ_ONLY, true);
+        if (fed != null && !localOnly) {
+            query.setParameter("federationId", fed);
+        }
+
+        List<String> matched = query.getResultList();
+        matchedUserIds.addAll(matched);
+        for (String uid : unknownUserIds) {
+            if (!matchedUserIds.contains(uid)) {
+                rejectedUserIds.add(uid);
+            }
+        }
+    }
+
     @Override
     public long countFiltered(LoginRecordFilter filter) {
-        List<String> smallFederationUserIds = resolveSmallFederationUserIdsIfApplicable(filter);
-        if (smallFederationUserIds != null && smallFederationUserIds.isEmpty()) {
+        List<String> smallScopeUserIds = resolveSmallUserScopeIdsIfApplicable(filter);
+        if (smallScopeUserIds != null && smallScopeUserIds.isEmpty()) {
             return 0L;
         }
 
         Map<String, Object> params = new HashMap<>();
-        boolean joinRealmUser = needsRealmUserJoin(filter, smallFederationUserIds);
+        boolean joinRealmUser = needsRealmUserJoin(filter, smallScopeUserIds);
         boolean joinAsn = filter != null && (filter.asn() != null || hasText(filter.search()));
         boolean joinUa = filter != null && hasText(filter.search());
 
@@ -357,7 +548,7 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
             jpql.append(" LEFT JOIN r.userAgent ua");
         }
         jpql.append(" WHERE 1=1");
-        appendFilters(jpql, params, filter, joinRealmUser, smallFederationUserIds);
+        appendFilters(jpql, params, filter, joinRealmUser, smallScopeUserIds);
 
         TypedQuery<Long> query = em().createQuery(jpql.toString(), Long.class);
         params.forEach(query::setParameter);
@@ -367,33 +558,41 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
     }
 
     /**
-     * Hybrid strategy for fast federation filtering without altering Keycloak's USER_ENTITY indexes:
+     * Hybrid strategy for fast realm and federation filtering without altering Keycloak's USER_ENTITY indexes:
      * when no selective index filter is set on geoaware_login, probe USER_ENTITY (LIMIT 501).
-     * Small/rare federations (e.g. Service Accounts, Local) resolve to an exact IN (:userIds) list
-     * that seeks idx_geoaware_login_user_time directly; large federations (&gt;500 users) return null
-     * and use the INNER JOIN UserEntity path driving newest-first from geoaware_login.
+     * Small realms (e.g. master) and small federations (e.g. Service Accounts, Local) resolve to an exact
+     * IN (:userIds) list that seeks idx_geoaware_login_user_time directly; large scopes (&gt;500 users) return null
+     * and drive newest-first from geoaware_login with PK-based USER_ENTITY batch verification.
      */
-    private List<String> resolveSmallFederationUserIdsIfApplicable(LoginRecordFilter filter) {
-        if (filter == null || hasText(filter.userId()) || !hasText(filter.realmId()) || !hasText(filter.federationId())) {
+    private List<String> resolveSmallUserScopeIdsIfApplicable(LoginRecordFilter filter) {
+        if (smallUserScopeLimit <= 0 || filter == null || hasText(filter.userId()) || !hasText(filter.realmId())) {
             return null;
         }
         if (hasSelectiveLoginIndexFilter(filter)) {
             return null;
         }
-        String fed = filter.federationId().trim();
+        String realmId = filter.realmId().trim();
+        String fed = hasText(filter.federationId()) ? filter.federationId().trim() : null;
         boolean localOnly = LoginRecordFilter.LOCAL_FEDERATION.equals(fed);
-        String jpql = localOnly
-                ? "SELECT u.id FROM UserEntity u WHERE u.realmId = :realmId AND u.federationLink IS NULL"
-                : "SELECT u.id FROM UserEntity u WHERE u.realmId = :realmId AND u.federationLink = :federationId";
+
+        String jpql;
+        if (fed == null) {
+            jpql = "SELECT u.id FROM UserEntity u WHERE u.realmId = :realmId";
+        } else if (localOnly) {
+            jpql = "SELECT u.id FROM UserEntity u WHERE u.realmId = :realmId AND u.federationLink IS NULL";
+        } else {
+            jpql = "SELECT u.id FROM UserEntity u WHERE u.realmId = :realmId AND u.federationLink = :federationId";
+        }
+
         TypedQuery<String> query = em().createQuery(jpql, String.class)
-                .setParameter("realmId", filter.realmId().trim())
-                .setMaxResults(SMALL_FEDERATION_USER_LIMIT + 1)
+                .setParameter("realmId", realmId)
+                .setMaxResults(smallUserScopeLimit + 1)
                 .setHint(AvailableHints.HINT_READ_ONLY, true);
-        if (!localOnly) {
+        if (fed != null && !localOnly) {
             query.setParameter("federationId", fed);
         }
         List<String> ids = query.getResultList();
-        return ids.size() <= SMALL_FEDERATION_USER_LIMIT ? ids : null;
+        return ids.size() <= smallUserScopeLimit ? ids : null;
     }
 
     private static boolean hasSelectiveLoginIndexFilter(LoginRecordFilter filter) {
@@ -401,7 +600,8 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
                 || hasText(filter.countryCode())
                 || filter.asn() != null
                 || filter.emailSent() != null
-                || (filter.riskFlagMask() != null && filter.riskFlagMask() > 0);
+                || (filter.riskFlagMask() != null && filter.riskFlagMask() > 0)
+                || (filter.deviceId() != null && filter.deviceId().length == 16);
     }
 
     private static boolean needsRealmUserJoin(LoginRecordFilter filter, List<String> smallFederationUserIds) {
@@ -492,6 +692,10 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
                     params.put("riskFlagValues", matchingValues);
                 }
             }
+        }
+        if (filter.deviceId() != null && filter.deviceId().length == 16) {
+            jpql.append(" AND r.deviceId = :deviceId");
+            params.put("deviceId", filter.deviceId());
         }
     }
 

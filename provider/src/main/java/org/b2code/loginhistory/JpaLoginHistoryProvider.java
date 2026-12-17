@@ -43,17 +43,37 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
     private final GeoIpProvider geoIpProvider;
     private final LoginRecordRepository loginRecordRepository;
     private final NetworkIntelProvider networkIntelProvider;
+    private final int deviceCookieDays;
+    private final int sharedDeviceUserThreshold;
 
     public JpaLoginHistoryProvider(KeycloakSession session) {
+        this(session, DeviceCookieHelper.DEFAULT_COOKIE_DAYS, DeviceCookieHelper.DEFAULT_SHARED_DEVICE_USER_THRESHOLD);
+    }
+
+    public JpaLoginHistoryProvider(KeycloakSession session, int deviceCookieDays, int sharedDeviceUserThreshold) {
         this.session = session;
         this.geoIpProvider = session.getProvider(GeoIpProvider.class);
         this.loginRecordRepository = session.getProvider(LoginRecordRepository.class);
         this.networkIntelProvider = session.getProvider(NetworkIntelProvider.class);
+        this.deviceCookieDays = deviceCookieDays;
+        this.sharedDeviceUserThreshold = sharedDeviceUserThreshold;
         checkEventListenerConfigured();
     }
 
     @Override
-    public void track(DeviceRepresentation device, String rawUserAgent, Event event, boolean emailSent) {
+    public DeviceCookieHelper.CookieState resolveOrIssueDeviceCookie(Event event) {
+        return DeviceCookieHelper.resolveOrIssue(session, event, deviceCookieDays);
+    }
+
+    @Override
+    public void track(
+            DeviceRepresentation device,
+            String rawUserAgent,
+            Event event,
+            boolean emailSent,
+            byte[] incomingDeviceId,
+            byte[] effectiveDeviceId
+    ) {
         if (event == null || event.getUserId() == null) {
             return;
         }
@@ -63,10 +83,15 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
                 ? networkIntelProvider.classify(geoIpInfo)
                 : NetworkClassification.NONE;
         int baseRiskFlags = classification.toRiskFlags();
-        DeviceFingerprint currentDevice = DeviceFingerprint.from(rawUserAgent, device);
         ImpossibleTravelPolicy basePolicy = networkIntelProvider != null
                 ? networkIntelProvider.getImpossibleTravelPolicy()
                 : ImpossibleTravelPolicy.DEFAULT;
+        byte[] normalizedIncomingId = (incomingDeviceId != null && incomingDeviceId.length == DeviceCookieHelper.DEVICE_ID_BYTES)
+                ? incomingDeviceId
+                : null;
+        byte[] normalizedEffectiveId = (effectiveDeviceId != null && effectiveDeviceId.length == DeviceCookieHelper.DEVICE_ID_BYTES)
+                ? effectiveDeviceId
+                : null;
 
         for (int attempt = 1; attempt <= MAX_RECORD_ATTEMPTS; attempt++) {
             try {
@@ -78,6 +103,10 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
                             ? effectiveIntel.getImpossibleTravelPolicy()
                             : basePolicy;
                     int riskFlags = baseRiskFlags;
+
+                    boolean sharedDevice = isSharedDevice(txRepo, normalizedIncomingId);
+                    DeviceFingerprint currentDevice = DeviceFingerprint.from(
+                            rawUserAgent, device, normalizedIncomingId, sharedDevice);
 
                     Instant lookbackStart = timestamp.minus(Duration.ofMinutes(Math.max(1, policy.maxLookbackMinutes())));
                     List<LoginRecordEntity> recent = txRepo.findRecentLogins(
@@ -100,7 +129,14 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
                                     asn,
                                     country,
                                     timestamp.minus(Duration.ofHours(policy.familiarCountryMinAgeHours()))
-                            )
+                            ),
+                            () -> currentDevice.hasPersonalDeviceId()
+                                    && policy.familiarCountryMinAgeHours() > 0
+                                    && txRepo.hasCleanDeviceHistoryBefore(
+                                            event.getUserId(),
+                                            normalizedIncomingId,
+                                            timestamp.minus(Duration.ofHours(policy.familiarCountryMinAgeHours()))
+                                    )
                     );
                     if (travel.impossibleTravel()) {
                         riskFlags |= RiskFlags.IMPOSSIBLE_TRAVEL;
@@ -120,7 +156,15 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
                                 geoIpInfo.formattedAsn());
                     }
 
-                    txRepo.recordLogin(event.getUserId(), timestamp, geoIpInfo, device, rawUserAgent, emailSent, riskFlags);
+                    txRepo.recordLogin(
+                            event.getUserId(),
+                            timestamp,
+                            geoIpInfo,
+                            device,
+                            rawUserAgent,
+                            emailSent,
+                            riskFlags,
+                            normalizedEffectiveId);
                     log.debugf("Tracked login for user %s from %s (%s, emailSent=%s, riskFlags=%d)",
                             event.getUserId(), geoIpInfo.ip(), geoIpInfo.countryCode(), emailSent, riskFlags);
                 });
@@ -173,6 +217,36 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
     }
 
     @Override
+    public boolean isUnknownDevice(int minAgeHours) {
+        String userId = getAuthenticatedUserId();
+        if (userId == null || deviceCookieDays <= 0) {
+            return false;
+        }
+        byte[] deviceId = DeviceCookieHelper.readDeviceId(session);
+        if (deviceId == null) {
+            return true;
+        }
+        if (isSharedDevice(loginRecordRepository, deviceId)) {
+            return true;
+        }
+        Instant cutoff = minAgeHours > 0
+                ? Instant.ofEpochMilli(Time.currentTimeMillis()).minus(Duration.ofHours(minAgeHours))
+                : null;
+        return !loginRecordRepository.hasCleanDeviceHistoryBefore(userId, deviceId, cutoff);
+    }
+
+    private boolean isSharedDevice(LoginRecordRepository repo, byte[] deviceId) {
+        if (repo == null || deviceId == null || deviceId.length != DeviceCookieHelper.DEVICE_ID_BYTES) {
+            return false;
+        }
+        if (sharedDeviceUserThreshold <= 0) {
+            return false;
+        }
+        int threshold = Math.max(2, sharedDeviceUserThreshold);
+        return repo.countDistinctUsersForDevice(deviceId, threshold) >= threshold;
+    }
+
+    @Override
     public boolean isImpossibleTravel(
             int windowMinutes,
             boolean triggerOnVpn,
@@ -214,7 +288,9 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
         DeviceRepresentationProvider deviceProvider = session.getProvider(DeviceRepresentationProvider.class);
         DeviceRepresentation device = deviceProvider != null ? deviceProvider.deviceRepresentation() : null;
         String rawUserAgent = RequestUserAgentHelper.extract(session);
-        DeviceFingerprint currentDevice = DeviceFingerprint.from(rawUserAgent, device);
+        byte[] incomingDeviceId = deviceCookieDays > 0 ? DeviceCookieHelper.readDeviceId(session) : null;
+        boolean sharedDevice = isSharedDevice(loginRecordRepository, incomingDeviceId);
+        DeviceFingerprint currentDevice = DeviceFingerprint.from(rawUserAgent, device, incomingDeviceId, sharedDevice);
 
         Instant now = Instant.ofEpochMilli(Time.currentTimeMillis());
         List<LoginRecordEntity> recent = loginRecordRepository.findRecentLogins(
@@ -237,7 +313,14 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
                         asn,
                         country,
                         now.minus(Duration.ofHours(policy.familiarCountryMinAgeHours()))
-                )
+                ),
+                () -> currentDevice.hasPersonalDeviceId()
+                        && policy.familiarCountryMinAgeHours() > 0
+                        && loginRecordRepository.hasCleanDeviceHistoryBefore(
+                                userId,
+                                incomingDeviceId,
+                                now.minus(Duration.ofHours(policy.familiarCountryMinAgeHours()))
+                        )
         );
         return result.impossibleTravel();
     }

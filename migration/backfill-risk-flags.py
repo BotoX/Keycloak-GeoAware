@@ -599,7 +599,7 @@ def evaluate_impossible_travel(
     asn_val: int,
     ua_id: int,
     is_hosting: bool,
-    recent_valid: collections.deque[tuple[int, str, int]],
+    recent_valid: collections.deque[tuple[int, str, int, str]],
     earliest_clean_ts: dict[str, int],
     earliest_clean_asn_ts: dict[tuple[int, str], int],
     ignored_target_countries: set[str],
@@ -609,6 +609,9 @@ def evaluate_impossible_travel(
     familiar_age_seconds: int,
     familiar_diff_dev_min_km: float,
     same_dev_min_km: float,
+    device_id: str = "",
+    is_shared_device: bool = False,
+    earliest_clean_device_ts: dict[str, int] | None = None,
 ) -> tuple[bool, str, int, float, float, bool, bool, bool]:
     """Mirror of org.b2code.risk.ImpossibleTravelDetector.evaluate."""
     if not cc or not recent_valid:
@@ -619,9 +622,16 @@ def evaluate_impossible_travel(
     window_start = ts - lookback_seconds
     familiar_cache: bool | None = None
     familiar_asn_cache: bool | None = None
+    familiar_device_cache: bool | None = None
+    has_personal_device = bool(device_id) and not is_shared_device
     suppressed_from_countries: set[str] = set()
 
-    for prev_ts, prev_cc, prev_ua_id in reversed(recent_valid):
+    for prev_entry in reversed(recent_valid):
+        if len(prev_entry) == 4:
+            prev_ts, prev_cc, prev_ua_id, prev_device_id = prev_entry
+        else:
+            prev_ts, prev_cc, prev_ua_id = prev_entry
+            prev_device_id = ""
         if prev_ts > ts or prev_ts < window_start:
             continue
         if prev_cc == cc:
@@ -644,7 +654,13 @@ def evaluate_impossible_travel(
                 continue
             implied_speed = (dist_km / (delta_sec / 3600.0)) if delta_sec > 0 else math.inf
 
-        same_device = ua_id > 0 and ua_id == prev_ua_id
+        if prev_device_id:
+            same_device = has_personal_device and device_id == prev_device_id
+            crypto_same_device = same_device
+        else:
+            same_device = ua_id > 0 and ua_id == prev_ua_id
+            crypto_same_device = False
+
         if familiar_cache is None:
             if familiar_age_seconds > 0:
                 first_clean = earliest_clean_ts.get(cc)
@@ -666,6 +682,15 @@ def evaluate_impossible_travel(
                 if dist_km < 0.0 or dist_km < familiar_diff_dev_min_km:
                     suppressed_from_countries.add(prev_cc)
                     continue
+                if crypto_same_device and familiar_age_seconds > 0 and earliest_clean_device_ts is not None:
+                    if familiar_device_cache is None:
+                        first_clean_dev = earliest_clean_device_ts.get(device_id)
+                        familiar_device_cache = (
+                            first_clean_dev is not None and first_clean_dev < (ts - familiar_age_seconds)
+                        )
+                    if familiar_device_cache:
+                        suppressed_from_countries.add(prev_cc)
+                        continue
                 if same_device and familiar_asn:
                     suppressed_from_countries.add(prev_cc)
                     continue
@@ -700,6 +725,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--familiar-country-hours", type=int, default=DEFAULT_FAMILIAR_COUNTRY_HOURS, help="Min age in hours of clean history to treat a country as familiar; 0 disables (default: 24)")
     p.add_argument("--familiar-diff-device-min-distance-km", type=float, default=DEFAULT_FAMILIAR_DIFF_DEVICE_MIN_DISTANCE_KM, help="Min distance in km to flag a familiar country on a different device (default: 3000)")
     p.add_argument("--same-device-min-distance-km", type=float, default=DEFAULT_SAME_DEVICE_MIN_DISTANCE_KM, help="Min distance in km to flag an unfamiliar country on the exact same device; 0 disables (default: 1500)")
+    p.add_argument("--shared-device-user-threshold", type=int, default=3, help="Distinct users on one DEVICE_ID to treat it as a shared/kiosk PC; 0 disables (default: 3)")
     p.add_argument("--batch-size", type=int, default=1000, help="IDs per UPDATE statement (default: 1000)")
     p.add_argument("--commit-every", type=int, default=5000, help="Commit transaction every N updated rows (default: 5000)")
     p.add_argument("--sample-limit", type=int, default=20, help="Max sample impossible-travel rows to print (default: 20)")
@@ -802,12 +828,45 @@ def main(argv: list[str] | None = None) -> int:
         return res
 
     base_cmd = build_mariadb_cmd(args)
-    query = (
-        "SELECT ID, USER_ID, UNIX_TIMESTAMP(TIMESTAMP), IP_ADDRESS, "
-        "COALESCE(COUNTRY_CODE, ''), COALESCE(ASN, 0), COALESCE(USER_AGENT_ID, 0), RISK_FLAGS "
-        "FROM geoaware_login "
-        "ORDER BY USER_ID ASC, TIMESTAMP ASC, ID ASC"
+
+    # Detect whether DEVICE_ID column exists (added by geoaware-v2-device-id)
+    col_check = subprocess.run(
+        base_cmd + ["--batch", "--raw", "--skip-column-names", "-e", "SHOW COLUMNS FROM geoaware_login LIKE 'DEVICE_ID'"],
+        capture_output=True,
+        text=True,
     )
+    has_device_id_col = col_check.returncode == 0 and bool(col_check.stdout.strip())
+    shared_devices: set[str] = set()
+    if has_device_id_col and args.shared_device_user_threshold > 0:
+        threshold = max(2, args.shared_device_user_threshold)
+        shared_q = (
+            "SELECT LOWER(HEX(DEVICE_ID)) FROM geoaware_login "
+            "WHERE DEVICE_ID IS NOT NULL "
+            f"GROUP BY DEVICE_ID HAVING COUNT(DISTINCT USER_ID) >= {threshold}"
+        )
+        shared_res = subprocess.run(
+            base_cmd + ["--batch", "--raw", "--skip-column-names", "-e", shared_q],
+            capture_output=True,
+            text=True,
+        )
+        if shared_res.returncode == 0:
+            shared_devices = {line.strip().lower() for line in shared_res.stdout.splitlines() if line.strip()}
+
+    if has_device_id_col:
+        query = (
+            "SELECT ID, USER_ID, UNIX_TIMESTAMP(TIMESTAMP), IP_ADDRESS, "
+            "COALESCE(COUNTRY_CODE, ''), COALESCE(ASN, 0), COALESCE(USER_AGENT_ID, 0), RISK_FLAGS, "
+            "COALESCE(LOWER(HEX(DEVICE_ID)), '') "
+            "FROM geoaware_login "
+            "ORDER BY USER_ID ASC, TIMESTAMP ASC, ID ASC"
+        )
+    else:
+        query = (
+            "SELECT ID, USER_ID, UNIX_TIMESTAMP(TIMESTAMP), IP_ADDRESS, "
+            "COALESCE(COUNTRY_CODE, ''), COALESCE(ASN, 0), COALESCE(USER_AGENT_ID, 0), RISK_FLAGS "
+            "FROM geoaware_login "
+            "ORDER BY USER_ID ASC, TIMESTAMP ASC, ID ASC"
+        )
     reader_cmd = base_cmd + ["--batch", "--raw", "--skip-column-names", "--quick", "-e", query]
 
     writer_proc = None
@@ -853,9 +912,10 @@ def main(argv: list[str] | None = None) -> int:
     uncommitted = 0
 
     current_user = None
-    recent_valid: collections.deque[tuple[int, str, int]] = collections.deque(maxlen=RECENT_LOGINS_LOOKBACK_LIMIT)
+    recent_valid: collections.deque[tuple[int, str, int, str]] = collections.deque(maxlen=RECENT_LOGINS_LOOKBACK_LIMIT)
     earliest_clean_ts: dict[str, int] = {}
     earliest_clean_asn_ts: dict[tuple[int, str], int] = {}
+    earliest_clean_device_ts: dict[str, int] = {}
 
     assert reader_proc.stdout is not None
     for line in reader_proc.stdout:
@@ -870,6 +930,7 @@ def main(argv: list[str] | None = None) -> int:
         asn_val = int(parts[5]) if parts[5] else 0
         ua_id = int(parts[6]) if parts[6] else 0
         existing_flags = int(parts[7]) if parts[7] else 0
+        device_id = parts[8].lower() if len(parts) >= 9 and parts[8] else ""
 
         total_rows += 1
         if user_id != current_user:
@@ -877,6 +938,7 @@ def main(argv: list[str] | None = None) -> int:
             recent_valid.clear()
             earliest_clean_ts.clear()
             earliest_clean_asn_ts.clear()
+            earliest_clean_device_ts.clear()
 
         trusted, trusted_vpn, relay, vpn, hosting = classify(ip_str, asn_val)
         flags = FLAG_NONE
@@ -909,6 +971,9 @@ def main(argv: list[str] | None = None) -> int:
                 familiar_age_seconds=familiar_age_seconds,
                 familiar_diff_dev_min_km=familiar_diff_dev_min_km,
                 same_dev_min_km=same_dev_min_km,
+                device_id=device_id,
+                is_shared_device=bool(device_id) and device_id in shared_devices,
+                earliest_clean_device_ts=earliest_clean_device_ts,
             )
             if hit:
                 flags |= FLAG_IMPOSSIBLE_TRAVEL
@@ -930,14 +995,17 @@ def main(argv: list[str] | None = None) -> int:
                         f"familiarAsn={'yes' if familiar_asn else 'no'}) "
                         f"flags={format_risk_flags(flags)} ip={ip_str} asn=AS{asn_val}"
                     )
-            recent_valid.append((ts, cc, ua_id))
+            recent_valid.append((ts, cc, ua_id, device_id))
 
-        # Track earliest clean (RISK_FLAGS = 0) login per country and per (ASN, country) for familiarity
-        if cc and flags == FLAG_NONE:
-            if cc not in earliest_clean_ts:
-                earliest_clean_ts[cc] = ts
-            if asn_val > 0 and (asn_val, cc) not in earliest_clean_asn_ts:
-                earliest_clean_asn_ts[(asn_val, cc)] = ts
+        # Track earliest clean (RISK_FLAGS = 0) login per country, (ASN, country), and device_id for familiarity
+        if flags == FLAG_NONE:
+            if cc:
+                if cc not in earliest_clean_ts:
+                    earliest_clean_ts[cc] = ts
+                if asn_val > 0 and (asn_val, cc) not in earliest_clean_asn_ts:
+                    earliest_clean_asn_ts[(asn_val, cc)] = ts
+            if device_id and device_id not in shared_devices and device_id not in earliest_clean_device_ts:
+                earliest_clean_device_ts[device_id] = ts
 
         if flags != existing_flags:
             changed_rows += 1

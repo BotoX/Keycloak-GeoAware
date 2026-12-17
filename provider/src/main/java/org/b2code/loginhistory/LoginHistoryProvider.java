@@ -7,9 +7,28 @@ import org.keycloak.representations.account.DeviceRepresentation;
 
 public interface LoginHistoryProvider extends Provider {
 
-    void track(DeviceRepresentation device, String rawUserAgent, Event event, boolean emailSent);
+    default void track(DeviceRepresentation device, String rawUserAgent, Event event, boolean emailSent) {
+        track(device, rawUserAgent, event, emailSent, null, null);
+    }
+
+    void track(
+            DeviceRepresentation device,
+            String rawUserAgent,
+            Event event,
+            boolean emailSent,
+            byte[] incomingDeviceId,
+            byte[] effectiveDeviceId
+    );
+
+    default DeviceCookieHelper.CookieState resolveOrIssueDeviceCookie(Event event) {
+        return DeviceCookieHelper.CookieState.NONE;
+    }
 
     boolean isUnknownLocation();
+
+    default boolean isUnknownDevice(int minAgeHours) {
+        return false;
+    }
 
     default boolean isImpossibleTravel(int windowMinutes, boolean triggerOnVpn, boolean triggerOnHosting) {
         return isImpossibleTravel(windowMinutes, triggerOnVpn, triggerOnHosting, false);

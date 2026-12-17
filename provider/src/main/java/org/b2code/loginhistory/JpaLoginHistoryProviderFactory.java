@@ -27,16 +27,27 @@ public class JpaLoginHistoryProviderFactory extends ServerInfoAwareFactory imple
     private static final String CLEANUP_INTERVAL_MINUTES_PARAM = "cleanupIntervalMinutes";
     private static final int CLEANUP_INTERVAL_MINUTES_DEFAULT = 5;
 
+    private static final String DEVICE_COOKIE_DAYS_PARAM = "deviceCookieDays";
+    private static final String SHARED_DEVICE_USER_THRESHOLD_PARAM = "sharedDeviceUserThreshold";
+
     private Config.Scope config;
+    private int deviceCookieDays = DeviceCookieHelper.DEFAULT_COOKIE_DAYS;
+    private int sharedDeviceUserThreshold = DeviceCookieHelper.DEFAULT_SHARED_DEVICE_USER_THRESHOLD;
 
     @Override
     public LoginHistoryProvider create(KeycloakSession session) {
-        return new JpaLoginHistoryProvider(session);
+        return new JpaLoginHistoryProvider(session, deviceCookieDays, sharedDeviceUserThreshold);
     }
 
     @Override
     public void init(Config.Scope scope) {
         this.config = scope;
+        if (scope != null) {
+            this.deviceCookieDays = scope.getInt(DEVICE_COOKIE_DAYS_PARAM, DeviceCookieHelper.DEFAULT_COOKIE_DAYS);
+            this.sharedDeviceUserThreshold = scope.getInt(
+                    SHARED_DEVICE_USER_THRESHOLD_PARAM,
+                    DeviceCookieHelper.DEFAULT_SHARED_DEVICE_USER_THRESHOLD);
+        }
     }
 
     @Override

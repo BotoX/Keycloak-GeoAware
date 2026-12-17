@@ -19,7 +19,14 @@ import java.util.List;
 @JBossLog
 public class LoginTrackerEventListenerProvider implements EventListenerProvider {
 
-    private record PendingLogin(Event event, DeviceRepresentation device, String userAgent, boolean emailSent) {
+    private record PendingLogin(
+            Event event,
+            DeviceRepresentation device,
+            String userAgent,
+            boolean emailSent,
+            byte[] incomingDeviceId,
+            byte[] effectiveDeviceId
+    ) {
     }
 
     private final KeycloakSession session;
@@ -50,7 +57,17 @@ public class LoginTrackerEventListenerProvider implements EventListenerProvider 
             DeviceRepresentation device = deviceProvider != null ? deviceProvider.deviceRepresentation() : null;
             String userAgent = RequestUserAgentHelper.extract(session);
             boolean emailSent = consumeEmailSentFlag(event);
-            pendingLogins.add(new PendingLogin(event.clone(), device, userAgent, emailSent));
+            LoginHistoryProvider history = session.getProvider(LoginHistoryProvider.class);
+            DeviceCookieHelper.CookieState cookieState = history != null
+                    ? history.resolveOrIssueDeviceCookie(event)
+                    : DeviceCookieHelper.CookieState.NONE;
+            pendingLogins.add(new PendingLogin(
+                    event.clone(),
+                    device,
+                    userAgent,
+                    emailSent,
+                    cookieState.incomingDeviceId(),
+                    cookieState.effectiveDeviceId()));
         }
     }
 
@@ -70,7 +87,13 @@ public class LoginTrackerEventListenerProvider implements EventListenerProvider 
     private void trackLogin(PendingLogin pending) {
         try {
             session.getProvider(LoginHistoryProvider.class)
-                    .track(pending.device(), pending.userAgent(), pending.event(), pending.emailSent());
+                    .track(
+                            pending.device(),
+                            pending.userAgent(),
+                            pending.event(),
+                            pending.emailSent(),
+                            pending.incomingDeviceId(),
+                            pending.effectiveDeviceId());
         } catch (Exception e) {
             log.error("Failed to track login event", e);
         }

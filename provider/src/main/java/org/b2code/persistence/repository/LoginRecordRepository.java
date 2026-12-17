@@ -22,7 +22,7 @@ public interface LoginRecordRepository extends Provider {
         return recordLogin(userId, time, geoIpInfo, device, rawUserAgent, emailSent, RiskFlags.NONE);
     }
 
-    LoginRecordEntity recordLogin(
+    default LoginRecordEntity recordLogin(
             String userId,
             Instant time,
             GeoIpInfo geoIpInfo,
@@ -30,6 +30,19 @@ public interface LoginRecordRepository extends Provider {
             String rawUserAgent,
             boolean emailSent,
             int riskFlags
+    ) {
+        return recordLogin(userId, time, geoIpInfo, device, rawUserAgent, emailSent, riskFlags, null);
+    }
+
+    LoginRecordEntity recordLogin(
+            String userId,
+            Instant time,
+            GeoIpInfo geoIpInfo,
+            DeviceRepresentation device,
+            String rawUserAgent,
+            boolean emailSent,
+            int riskFlags,
+            byte[] deviceId
     );
 
     boolean hasCountryBeenUsed(String userId, String countryCode);
@@ -51,6 +64,23 @@ public interface LoginRecordRepository extends Provider {
      */
     default boolean hasCleanAsnHistoryBefore(String userId, Long asn, String countryCode, Instant beforeTime) {
         return false;
+    }
+
+    /**
+     * Returns true when the user has at least one clean ({@code RISK_FLAGS = 0}) login
+     * from {@code deviceId}. When {@code beforeTime} is non-null, requires a login strictly
+     * before {@code beforeTime}.
+     */
+    default boolean hasCleanDeviceHistoryBefore(String userId, byte[] deviceId, Instant beforeTime) {
+        return false;
+    }
+
+    /**
+     * Counts distinct users seen with {@code deviceId}, capped at {@code maxToCount} so the
+     * query stops immediately once the shared-device threshold is reached.
+     */
+    default int countDistinctUsersForDevice(byte[] deviceId, int maxToCount) {
+        return 0;
     }
 
     List<LoginRecordEntity> findRecentLogins(String userId, Instant since, int maxResults);

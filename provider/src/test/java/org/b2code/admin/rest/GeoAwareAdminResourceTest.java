@@ -8,6 +8,8 @@ import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.StreamingOutput;
 import jakarta.ws.rs.ext.RuntimeDelegate;
+import org.b2code.TestJaxRsRuntimeDelegate;
+import org.b2code.loginhistory.DeviceCookieHelper;
 import org.b2code.persistence.entity.AsnEntity;
 import org.b2code.persistence.entity.LoginRecordEntity;
 import org.b2code.persistence.entity.UserAgentEntity;
@@ -49,53 +51,7 @@ class GeoAwareAdminResourceTest {
 
     @BeforeAll
     static void initJaxRsRuntimeDelegate() {
-        RuntimeDelegate delegate = mock(RuntimeDelegate.class, withSettings().strictness(org.mockito.quality.Strictness.LENIENT));
-        when(delegate.createResponseBuilder()).thenAnswer(inv -> {
-            AtomicInteger status = new AtomicInteger(200);
-            AtomicReference<Object> entity = new AtomicReference<>();
-            MultivaluedMap<String, Object> headers = new MultivaluedHashMap<>();
-
-            Response.ResponseBuilder builder = mock(Response.ResponseBuilder.class,
-                    withSettings().strictness(org.mockito.quality.Strictness.LENIENT).defaultAnswer(org.mockito.Answers.RETURNS_SELF));
-            when(builder.status(anyInt())).thenAnswer(i -> {
-                status.set(i.getArgument(0));
-                return builder;
-            });
-            when(builder.status(any(Response.StatusType.class))).thenAnswer(i -> {
-                Response.StatusType st = i.getArgument(0);
-                status.set(st.getStatusCode());
-                return builder;
-            });
-            when(builder.entity(any())).thenAnswer(i -> {
-                entity.set(i.getArgument(0));
-                return builder;
-            });
-            when(builder.header(anyString(), any())).thenAnswer(i -> {
-                headers.add(i.getArgument(0), i.getArgument(1));
-                return builder;
-            });
-            when(builder.build()).thenAnswer(i -> {
-                Response response = mock(Response.class, withSettings().strictness(org.mockito.quality.Strictness.LENIENT));
-                int code = status.get();
-                Response.Status statusEnum = Response.Status.fromStatusCode(code);
-                when(response.getStatus()).thenReturn(code);
-                when(response.getStatusInfo()).thenReturn(statusEnum != null ? statusEnum : Response.Status.OK);
-                when(response.getEntity()).thenReturn(entity.get());
-                when(response.getHeaders()).thenReturn(headers);
-                when(response.getHeaderString(anyString())).thenAnswer(hInv -> {
-                    Object val = headers.getFirst(hInv.getArgument(0));
-                    return val != null ? val.toString() : null;
-                });
-                return response;
-            });
-            return builder;
-        });
-        RuntimeDelegate.setInstance(delegate);
-    }
-
-    @AfterAll
-    static void clearJaxRsRuntimeDelegate() {
-        RuntimeDelegate.setInstance(null);
+        TestJaxRsRuntimeDelegate.install();
     }
 
     @Mock private KeycloakSession session;
@@ -132,6 +88,7 @@ class GeoAwareAdminResourceTest {
                         .build())
                 .emailSent(true)
                 .riskFlags(RiskFlags.IMPOSSIBLE_TRAVEL | RiskFlags.HOSTING)
+                .deviceId(DeviceCookieHelper.parseHex("0123456789abcdef0123456789abcdef"))
                 .build();
 
         when(repository.findFiltered(any(), eq(0), eq(100))).thenReturn(List.of(entity));
@@ -139,7 +96,8 @@ class GeoAwareAdminResourceTest {
 
         GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
         LoginRecordPageRepresentation page = resource.getUserLogins(
-                "user-1", "143.50.", "at", null, "AS1205", "2026-12-01", "2026-12-16", "graz", true, "IMPOSSIBLE_TRAVEL", -5, 500);
+                "user-1", "143.50.", "at", null, "AS1205", "2026-12-01", "2026-12-16", "graz", true, "IMPOSSIBLE_TRAVEL",
+                "0123456789abcdef0123456789abcdef", -5, 500);
 
         verify(userAuth).requireView(user);
 
@@ -154,6 +112,7 @@ class GeoAwareAdminResourceTest {
         assertEquals(Instant.parse("2026-12-16T23:59:59.999999999Z"), captured.dateTo());
         assertEquals(Boolean.TRUE, captured.emailSent());
         assertEquals(RiskFlags.IMPOSSIBLE_TRAVEL, captured.riskFlagMask());
+        assertArrayEquals(DeviceCookieHelper.parseHex("0123456789abcdef0123456789abcdef"), captured.deviceId());
 
         assertEquals(1L, page.total());
         assertEquals(1, page.items().size());
@@ -165,6 +124,7 @@ class GeoAwareAdminResourceTest {
         assertEquals("Mozilla/5.0 Chrome/130", rep.userAgent());
         assertTrue(rep.emailSent());
         assertEquals(List.of("IMPOSSIBLE_TRAVEL", "HOSTING"), rep.riskFlagNames());
+        assertEquals("0123456789abcdef0123456789abcdef", rep.deviceId());
     }
 
     @Test
@@ -175,7 +135,7 @@ class GeoAwareAdminResourceTest {
 
         GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
         assertThrows(NotFoundException.class, () ->
-                resource.getUserLogins("missing", null, null, null, null, null, null, null, null, null, 0, 10));
+                resource.getUserLogins("missing", null, null, null, null, null, null, null, null, null, null, 0, 10));
         verify(userAuth).requireQuery();
     }
 
@@ -186,7 +146,7 @@ class GeoAwareAdminResourceTest {
 
         GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
         assertThrows(jakarta.ws.rs.ForbiddenException.class, () ->
-                resource.getUserLogins("missing", null, null, null, null, null, null, null, null, null, 0, 10));
+                resource.getUserLogins("missing", null, null, null, null, null, null, null, null, null, null, 0, 10));
         verifyNoInteractions(userProvider);
     }
 
@@ -198,11 +158,13 @@ class GeoAwareAdminResourceTest {
 
         GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
         assertThrows(BadRequestException.class, () ->
-                resource.getUserLogins("user-1", null, null, null, "INVALID", null, null, null, null, null, 0, 10));
+                resource.getUserLogins("user-1", null, null, null, "INVALID", null, null, null, null, null, null, 0, 10));
         assertThrows(BadRequestException.class, () ->
-                resource.getUserLogins("user-1", null, null, null, null, "not-a-date", null, null, null, null, 0, 10));
+                resource.getUserLogins("user-1", null, null, null, null, "not-a-date", null, null, null, null, null, 0, 10));
         assertThrows(BadRequestException.class, () ->
-                resource.getUserLogins("user-1", null, null, null, null, null, null, null, null, "BOGUS_FLAG", 0, 10));
+                resource.getUserLogins("user-1", null, null, null, null, null, null, null, null, "BOGUS_FLAG", null, 0, 10));
+        assertThrows(BadRequestException.class, () ->
+                resource.getUserLogins("user-1", null, null, null, null, null, null, null, null, null, "not-hex", 0, 10));
     }
 
     @Test
@@ -252,7 +214,7 @@ class GeoAwareAdminResourceTest {
                 .thenReturn(List.of(second));
 
         GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
-        Response response = resource.exportUserLogins("user-1", null, null, null, null, null, null, null, null, null);
+        Response response = resource.exportUserLogins("user-1", null, null, null, null, null, null, null, null, null, null);
 
         verify(userAuth).requireQuery();
         verify(userAuth).requireView(user);
@@ -267,9 +229,9 @@ class GeoAwareAdminResourceTest {
         String csv = readStreamingCsv(response);
         String[] lines = csv.split("\r\n");
         assertEquals(1 + GeoAwareAdminResource.EXPORT_BATCH_SIZE + 1, lines.length);
-        assertEquals("id,timestamp,ipAddress,countryCode,country,asn,asDomain,asName,emailSent,riskFlags,deviceBrowser,deviceOs,deviceOsVersion,deviceType,deviceIsMobile,userAgent", lines[0]);
-        assertEquals("10,2026-12-16T20:00:00Z,143.50.1.2,AT,Austria,AS1205,uni-graz.at,\"University, \"\"Graz\"\"\",true,VPN;HOSTING,Chrome/130,Windows,10,Other,false,\"'=HYPERLINK(\"\"https://evil.example\"\")\"", lines[1]);
-        assertEquals("11,2026-12-16T21:00:00Z,89.47.191.6,SE,Sweden,,,,false,,,,,,,", lines[lines.length - 1]);
+        assertEquals("id,timestamp,ipAddress,countryCode,country,asn,asDomain,asName,emailSent,riskFlags,deviceId,deviceBrowser,deviceOs,deviceOsVersion,deviceType,deviceIsMobile,userAgent", lines[0]);
+        assertEquals("10,2026-12-16T20:00:00Z,143.50.1.2,AT,Austria,AS1205,uni-graz.at,\"University, \"\"Graz\"\"\",true,VPN;HOSTING,,Chrome/130,Windows,10,Other,false,\"'=HYPERLINK(\"\"https://evil.example\"\")\"", lines[1]);
+        assertEquals("11,2026-12-16T21:00:00Z,89.47.191.6,SE,Sweden,,,,false,,,,,,,,", lines[lines.length - 1]);
     }
 
     @Test
@@ -323,7 +285,7 @@ class GeoAwareAdminResourceTest {
         when(repository.countFiltered(any())).thenReturn(1L);
 
         LoginRecordPageRepresentation realmPage = resource.getRealmLogins(
-                null, "jdoe", "fed-pers", null, null, "AT", null, null, null, null, null, "IMPOSSIBLE_TRAVEL", 0, 20);
+                null, "jdoe", "fed-pers", null, null, "AT", null, null, null, null, null, "IMPOSSIBLE_TRAVEL", null, 0, 20);
         assertEquals(1L, realmPage.total());
         assertEquals("jdoe", realmPage.items().getFirst().username());
         assertEquals("fed-pers", realmPage.items().getFirst().federationId());
@@ -332,14 +294,14 @@ class GeoAwareAdminResourceTest {
 
         // Mismatched federation for resolved user returns empty without querying DB
         LoginRecordPageRepresentation mismatch = resource.getRealmLogins(
-                null, "jdoe", "fed-stud", null, null, null, null, null, null, null, null, null, 0, 20);
+                null, "jdoe", "fed-stud", null, null, null, null, null, null, null, null, null, null, 0, 20);
         assertEquals(0L, mismatch.total());
         assertTrue(mismatch.items().isEmpty());
 
         when(repository.findFilteredBatchAfter(any(), isNull(), isNull(), eq(GeoAwareAdminResource.EXPORT_BATCH_SIZE)))
                 .thenReturn(List.of(row));
         Response realmCsvResp = resource.exportRealmLogins(
-                null, "jdoe", "fed-pers", null, null, "AT", null, null, null, null, null, "IMPOSSIBLE_TRAVEL");
+                null, "jdoe", "fed-pers", null, null, "AT", null, null, null, null, null, "IMPOSSIBLE_TRAVEL", null);
         assertEquals(200, realmCsvResp.getStatus());
         assertEquals("nosniff", realmCsvResp.getHeaderString("X-Content-Type-Options"));
         String realmCsv = readStreamingCsv(realmCsvResp);
@@ -378,7 +340,7 @@ class GeoAwareAdminResourceTest {
 
         GeoAwareAdminResource resource = new GeoAwareAdminResource(session, realm, auth);
         LoginRecordPageRepresentation page = resource.getRealmLogins(
-                null, null, null, null, null, null, null, null, null, null, null, null, 0, 2);
+                null, null, null, null, null, null, null, null, null, null, null, null, null, 0, 2);
 
         assertEquals(2, page.items().size());
         assertEquals(LoginRecordFilter.LOCAL_FEDERATION, page.items().getFirst().federationId());

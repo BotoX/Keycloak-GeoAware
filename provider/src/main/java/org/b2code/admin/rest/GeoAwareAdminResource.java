@@ -7,6 +7,7 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.StreamingOutput;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.jbosslog.JBossLog;
+import org.b2code.loginhistory.DeviceCookieHelper;
 import org.b2code.persistence.entity.AsnEntity;
 import org.b2code.persistence.entity.LoginRecordEntity;
 import org.b2code.persistence.repository.LoginRecordFilter;
@@ -50,11 +51,11 @@ public class GeoAwareAdminResource {
     public static final int MAX_REALM_EXPORT_ROWS = MAX_EXPORT_ROWS;
     private static final String CSV_MEDIA_TYPE = "text/csv; charset=UTF-8";
     private static final String USER_CSV_HEADER =
-            "id,timestamp,ipAddress,countryCode,country,asn,asDomain,asName,emailSent,riskFlags,"
+            "id,timestamp,ipAddress,countryCode,country,asn,asDomain,asName,emailSent,riskFlags,deviceId,"
                     + "deviceBrowser,deviceOs,deviceOsVersion,deviceType,deviceIsMobile,userAgent\r\n";
     private static final String LOCAL_FEDERATION_LABEL = "Local (non-federated)";
     private static final String REALM_CSV_HEADER =
-            "id,userId,username,federation,timestamp,ipAddress,countryCode,country,asn,asDomain,asName,emailSent,riskFlags,"
+            "id,userId,username,federation,timestamp,ipAddress,countryCode,country,asn,asDomain,asName,emailSent,riskFlags,deviceId,"
                     + "deviceBrowser,deviceOs,deviceOsVersion,deviceType,deviceIsMobile,userAgent\r\n";
 
     private final KeycloakSession session;
@@ -75,13 +76,14 @@ public class GeoAwareAdminResource {
             @QueryParam("search") String search,
             @QueryParam("emailSent") Boolean emailSent,
             @QueryParam("riskFlag") String riskFlag,
+            @QueryParam("deviceId") String deviceId,
             @QueryParam("first") @DefaultValue("0") int first,
             @QueryParam("max") @DefaultValue("20") int max
     ) {
         UserModel user = requireViewableUser(userId);
 
         LoginRecordFilter filter = buildFilter(
-                user.getId(), null, null, ipAddress, countryCode, excludeCountryCode, asn, dateFrom, dateTo, search, emailSent, riskFlag);
+                user.getId(), null, null, ipAddress, countryCode, excludeCountryCode, asn, dateFrom, dateTo, search, emailSent, riskFlag, deviceId);
         return queryPage(filter, first, max, false, true);
     }
 
@@ -108,12 +110,13 @@ public class GeoAwareAdminResource {
             @QueryParam("dateTo") String dateTo,
             @QueryParam("search") String search,
             @QueryParam("emailSent") Boolean emailSent,
-            @QueryParam("riskFlag") String riskFlag
+            @QueryParam("riskFlag") String riskFlag,
+            @QueryParam("deviceId") String deviceId
     ) {
         UserModel user = requireViewableUser(userId);
 
         LoginRecordFilter filter = buildFilter(
-                user.getId(), null, null, ipAddress, countryCode, excludeCountryCode, asn, dateFrom, dateTo, search, emailSent, riskFlag);
+                user.getId(), null, null, ipAddress, countryCode, excludeCountryCode, asn, dateFrom, dateTo, search, emailSent, riskFlag, deviceId);
         StreamingOutput stream = createCsvStream(filter, false, MAX_EXPORT_ROWS, "user:" + user.getId());
         String filename = buildExportFilename("geoaware-logins-" + safeSlug(user.getUsername(), user.getId()));
 
@@ -167,6 +170,7 @@ public class GeoAwareAdminResource {
             @QueryParam("search") String search,
             @QueryParam("emailSent") Boolean emailSent,
             @QueryParam("riskFlag") String riskFlag,
+            @QueryParam("deviceId") String deviceId,
             @QueryParam("first") @DefaultValue("0") int first,
             @QueryParam("max") @DefaultValue("20") int max
     ) {
@@ -178,7 +182,7 @@ public class GeoAwareAdminResource {
         }
 
         LoginRecordFilter filter = buildFilter(
-                resolved.userId(), realm.getId(), federationId, ipAddress, countryCode, excludeCountryCode, asn, dateFrom, dateTo, search, emailSent, riskFlag);
+                resolved.userId(), realm.getId(), federationId, ipAddress, countryCode, excludeCountryCode, asn, dateFrom, dateTo, search, emailSent, riskFlag, deviceId);
         // Avoid multi-second COUNT(*) across millions of realm rows; compute exact total only when scoped to a single user
         boolean computeTotal = resolved.userId() != null;
         return queryPage(filter, first, max, true, computeTotal);
@@ -199,7 +203,8 @@ public class GeoAwareAdminResource {
             @QueryParam("dateTo") String dateTo,
             @QueryParam("search") String search,
             @QueryParam("emailSent") Boolean emailSent,
-            @QueryParam("riskFlag") String riskFlag
+            @QueryParam("riskFlag") String riskFlag,
+            @QueryParam("deviceId") String deviceId
     ) {
         auth.users().requireView();
 
@@ -208,7 +213,7 @@ public class GeoAwareAdminResource {
         if (resolved.notFound()) {
             String actor = resolveAdminActor();
             String realmName = realm != null ? realm.getName() : "?";
-            String filterDesc = filterSummary(null, federationId, ipAddress, countryCode, riskFlag);
+            String filterDesc = filterSummary(null, federationId, ipAddress, countryCode, riskFlag, deviceId);
             stream = output -> {
                 output.write(REALM_CSV_HEADER.getBytes(StandardCharsets.UTF_8));
                 output.flush();
@@ -216,7 +221,7 @@ public class GeoAwareAdminResource {
             };
         } else {
             LoginRecordFilter filter = buildFilter(
-                    resolved.userId(), realm.getId(), federationId, ipAddress, countryCode, excludeCountryCode, asn, dateFrom, dateTo, search, emailSent, riskFlag);
+                    resolved.userId(), realm.getId(), federationId, ipAddress, countryCode, excludeCountryCode, asn, dateFrom, dateTo, search, emailSent, riskFlag, deviceId);
             String scope = resolved.userId() != null ? "realm:user:" + resolved.userId() : "realm";
             stream = createCsvStream(filter, true, MAX_EXPORT_ROWS, scope);
         }
@@ -406,7 +411,8 @@ public class GeoAwareAdminResource {
         Map<String, String> federationNames = includeUserColumns ? loadFederationNameMap() : null;
         String filterDesc = filterSummary(
                 filter.userId(), filter.federationId(), filter.ipAddress(), filter.countryCode(),
-                filter.riskFlagMask() != null ? String.valueOf(filter.riskFlagMask()) : null);
+                filter.riskFlagMask() != null ? String.valueOf(filter.riskFlagMask()) : null,
+                DeviceCookieHelper.formatHex(filter.deviceId()));
 
         return output -> {
             BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(output, StandardCharsets.UTF_8), 16 * 1024);
@@ -499,13 +505,14 @@ public class GeoAwareAdminResource {
         return "unknown";
     }
 
-    private static String filterSummary(String userId, String federationId, String ip, String cc, String riskFlag) {
-        List<String> parts = new ArrayList<>(5);
+    private static String filterSummary(String userId, String federationId, String ip, String cc, String riskFlag, String deviceId) {
+        List<String> parts = new ArrayList<>(6);
         if (userId != null && !userId.isBlank()) parts.add("userId=" + userId);
         if (federationId != null && !federationId.isBlank()) parts.add("federationId=" + federationId);
         if (ip != null && !ip.isBlank()) parts.add("ip=" + ip);
         if (cc != null && !cc.isBlank()) parts.add("cc=" + cc);
         if (riskFlag != null && !riskFlag.isBlank()) parts.add("risk=" + riskFlag);
+        if (deviceId != null && !deviceId.isBlank()) parts.add("deviceId=" + deviceId);
         return String.join(", ", parts);
     }
 
@@ -526,6 +533,7 @@ public class GeoAwareAdminResource {
                 .append(escapeCsv(rep.asName())).append(',')
                 .append(rep.emailSent()).append(',')
                 .append(escapeCsv(RiskFlags.toCsvString(rep.riskFlags()))).append(',')
+                .append(escapeCsv(rep.deviceId())).append(',')
                 .append(escapeCsv(rep.deviceBrowser())).append(',')
                 .append(escapeCsv(rep.deviceOs())).append(',')
                 .append(escapeCsv(rep.deviceOsVersion())).append(',')
@@ -578,7 +586,8 @@ public class GeoAwareAdminResource {
             String dateToParam,
             String search,
             Boolean emailSent,
-            String riskFlagParam
+            String riskFlagParam,
+            String deviceIdParam
     ) {
         Long parsedAsn = null;
         if (asnParam != null && !asnParam.isBlank()) {
@@ -593,6 +602,14 @@ public class GeoAwareAdminResource {
             riskFlagMask = RiskFlags.parseFilterMask(riskFlagParam);
             if (riskFlagMask == null) {
                 throw new BadRequestException("Invalid riskFlag parameter: " + riskFlagParam);
+            }
+        }
+
+        byte[] parsedDeviceId = null;
+        if (deviceIdParam != null && !deviceIdParam.isBlank()) {
+            parsedDeviceId = DeviceCookieHelper.parseHex(deviceIdParam);
+            if (parsedDeviceId == null) {
+                throw new BadRequestException("Invalid deviceId parameter (expected 32 hex characters): " + deviceIdParam);
             }
         }
 
@@ -612,6 +629,7 @@ public class GeoAwareAdminResource {
                 .search(search)
                 .emailSent(emailSent)
                 .riskFlagMask(riskFlagMask)
+                .deviceId(parsedDeviceId)
                 .build();
     }
 

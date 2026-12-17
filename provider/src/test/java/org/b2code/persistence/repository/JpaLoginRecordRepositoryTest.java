@@ -269,11 +269,81 @@ class JpaLoginRecordRepositoryTest {
         assertEquals(0L, repository.countFiltered(missingFed));
         assertTrue(repository.findFiltered(missingFed, 0, 10).isEmpty());
 
-        // Combined with selective riskFlag filter (uses INNER JOIN UserEntity path)
+        // Combined with selective riskFlag filter (uses no-join batch verification path)
         LoginRecordFilter persRisk = LoginRecordFilter.builder()
                 .realmId("UniGraz").federationId("fed-pers").riskFlagMask(RiskFlags.IMPOSSIBLE_TRAVEL).build();
         assertEquals(1L, repository.countFiltered(persRisk));
         assertEquals("73.15.20.1", repository.findFiltered(persRisk, 0, 10).getFirst().getIpAddress());
+    }
+
+    @Test
+    void largeRealmBatchVerificationHandlesInterleavedRealmsPaginationKeysetAndFederations() {
+        // smallUserScopeLimit=0 forces the large-realm no-join batch verification path
+        JpaLoginRecordRepository largeRealmRepo = new JpaLoginRecordRepository(em, 0);
+        Instant base = Instant.parse("2026-12-17T03:00:00Z");
+
+        inTx(() -> {
+            // Interleave UniGraz and OtherRealm rows, including identical timestamps to exercise (time, id) tie-breaking
+            repository.recordLogin("user-1", base,
+                    new GeoIpInfo("143.50.1.1", "AT", "Austria", 1205L, "uni-graz.at", "UniGraz"),
+                    null, "UA-1", false, RiskFlags.NONE);
+            repository.recordLogin("user-other", base.plus(1, ChronoUnit.MINUTES),
+                    new GeoIpInfo("1.1.1.1", "AU", "Australia", 13335L, "cloudflare.com", "Cloudflare"),
+                    null, "UA-Other", false, RiskFlags.NONE);
+            repository.recordLogin("user-2", base.plus(2, ChronoUnit.MINUTES),
+                    new GeoIpInfo("143.50.1.2", "AT", "Austria", 1205L, "uni-graz.at", "UniGraz"),
+                    null, "UA-2", false, RiskFlags.NONE);
+            repository.recordLogin("user-other", base.plus(2, ChronoUnit.MINUTES),
+                    new GeoIpInfo("1.1.1.2", "AU", "Australia", 13335L, "cloudflare.com", "Cloudflare"),
+                    null, "UA-Other", false, RiskFlags.NONE);
+            repository.recordLogin("user-local", base.plus(2, ChronoUnit.MINUTES),
+                    new GeoIpInfo("143.50.1.3", "AT", "Austria", 1205L, "uni-graz.at", "UniGraz"),
+                    null, "UA-Local", true, RiskFlags.VPN);
+            repository.recordLogin("user-other", base.plus(3, ChronoUnit.MINUTES),
+                    new GeoIpInfo("1.1.1.3", "AU", "Australia", 13335L, "cloudflare.com", "Cloudflare"),
+                    null, "UA-Other", false, RiskFlags.NONE);
+            repository.recordLogin("user-1", base.plus(4, ChronoUnit.MINUTES),
+                    new GeoIpInfo("143.50.1.4", "DE", "Germany", 3320L, "telekom.de", "Telekom"),
+                    null, "UA-Telekom", true, RiskFlags.IMPOSSIBLE_TRAVEL);
+            repository.recordLogin("user-other", base.plus(5, ChronoUnit.MINUTES),
+                    new GeoIpInfo("1.1.1.4", "AU", "Australia", 13335L, "cloudflare.com", "Cloudflare"),
+                    null, "UA-Other", false, RiskFlags.NONE);
+        });
+        em.clear();
+
+        LoginRecordFilter realmFilter = LoginRecordFilter.builder().realmId("UniGraz").build();
+
+        // Offset pagination across multiple adaptive batches with interleaved OtherRealm rows
+        List<LoginRecordEntity> p1 = largeRealmRepo.findFiltered(realmFilter, 0, 2);
+        List<LoginRecordEntity> p2 = largeRealmRepo.findFiltered(realmFilter, 2, 2);
+        List<LoginRecordEntity> p3 = largeRealmRepo.findFiltered(realmFilter, 4, 2);
+        assertEquals(List.of("143.50.1.4", "143.50.1.3"), p1.stream().map(LoginRecordEntity::getIpAddress).toList());
+        assertEquals(List.of("143.50.1.2", "143.50.1.1"), p2.stream().map(LoginRecordEntity::getIpAddress).toList());
+        assertTrue(p3.isEmpty());
+
+        // Keyset pagination produces identical order across tie timestamps
+        List<LoginRecordEntity> k1 = largeRealmRepo.findFilteredBatchAfter(realmFilter, null, null, 2);
+        assertEquals(List.of("143.50.1.4", "143.50.1.3"), k1.stream().map(LoginRecordEntity::getIpAddress).toList());
+        LoginRecordEntity cursor = k1.getLast();
+        List<LoginRecordEntity> k2 = largeRealmRepo.findFilteredBatchAfter(realmFilter, cursor.getTime(), cursor.getId(), 2);
+        assertEquals(List.of("143.50.1.2", "143.50.1.1"), k2.stream().map(LoginRecordEntity::getIpAddress).toList());
+        LoginRecordEntity cursor2 = k2.getLast();
+        assertTrue(largeRealmRepo.findFilteredBatchAfter(realmFilter, cursor2.getTime(), cursor2.getId(), 2).isEmpty());
+
+        // Federation filtering on the large-realm no-join path
+        LoginRecordFilter fedPers = LoginRecordFilter.builder().realmId("UniGraz").federationId("fed-pers").build();
+        assertEquals(List.of("143.50.1.4", "143.50.1.1"),
+                largeRealmRepo.findFiltered(fedPers, 0, 10).stream().map(LoginRecordEntity::getIpAddress).toList());
+
+        LoginRecordFilter fedLocal = LoginRecordFilter.builder()
+                .realmId("UniGraz").federationId(LoginRecordFilter.LOCAL_FEDERATION).build();
+        assertEquals(List.of("143.50.1.3"),
+                largeRealmRepo.findFiltered(fedLocal, 0, 10).stream().map(LoginRecordEntity::getIpAddress).toList());
+
+        // Empty realm on small-realm probe path short-circuits cleanly
+        LoginRecordFilter emptyRealm = LoginRecordFilter.builder().realmId("NonExistentRealm").build();
+        assertTrue(repository.findFiltered(emptyRealm, 0, 10).isEmpty());
+        assertEquals(0L, repository.countFiltered(emptyRealm));
     }
 
     @Test
@@ -401,6 +471,55 @@ class JpaLoginRecordRepositoryTest {
         assertFalse(repository.hasCleanAsnHistoryBefore("user-1", 1205L, "US", base.plus(2, ChronoUnit.DAYS)));
         assertFalse(repository.hasCleanAsnHistoryBefore("user-1", 7922L, "US", base.plus(2, ChronoUnit.DAYS)));
         assertFalse(repository.hasCleanAsnHistoryBefore("user-1", null, "AT", base.plus(2, ChronoUnit.DAYS)));
+    }
+
+    @Test
+    void storesDeviceIdFiltersByDeviceDetectsSharedDevicesAndChecksCleanDeviceHistory() {
+        Instant base = Instant.parse("2026-12-16T10:00:00Z");
+        byte[] personalDev = org.b2code.loginhistory.DeviceCookieHelper.parseHex("11111111111111111111111111111111");
+        byte[] sharedDev = org.b2code.loginhistory.DeviceCookieHelper.parseHex("22222222222222222222222222222222");
+        byte[] flaggedOnlyDev = org.b2code.loginhistory.DeviceCookieHelper.parseHex("33333333333333333333333333333333");
+
+        inTx(() -> {
+            repository.recordLogin("user-1", base,
+                    new GeoIpInfo("143.50.1.1", "AT", "Austria", 1114L, "uni-graz.at", "UniGraz"),
+                    null, "Chrome/130", false, RiskFlags.NONE, personalDev);
+            repository.recordLogin("user-1", base.plus(10, ChronoUnit.MINUTES),
+                    new GeoIpInfo("73.15.20.1", "US", "United States", 7922L, "comcast.net", "Comcast"),
+                    null, "Chrome/130", false, RiskFlags.IMPOSSIBLE_TRAVEL, flaggedOnlyDev);
+
+            // Shared lab PC used by 3 distinct users
+            repository.recordLogin("user-1", base.plus(20, ChronoUnit.MINUTES),
+                    new GeoIpInfo("143.50.2.1", "AT", "Austria", 1114L, "uni-graz.at", "UniGraz"),
+                    null, "Chrome/130", false, RiskFlags.NONE, sharedDev);
+            repository.recordLogin("user-2", base.plus(25, ChronoUnit.MINUTES),
+                    new GeoIpInfo("143.50.2.1", "AT", "Austria", 1114L, "uni-graz.at", "UniGraz"),
+                    null, "Chrome/130", false, RiskFlags.NONE, sharedDev);
+            repository.recordLogin("user-local", base.plus(30, ChronoUnit.MINUTES),
+                    new GeoIpInfo("143.50.2.1", "AT", "Austria", 1114L, "uni-graz.at", "UniGraz"),
+                    null, "Chrome/130", false, RiskFlags.NONE, sharedDev);
+        });
+        em.clear();
+
+        // Filter by deviceId across realm
+        List<LoginRecordEntity> personalRows = repository.findFiltered(
+                LoginRecordFilter.builder().realmId("UniGraz").deviceId(personalDev).build(), 0, 10);
+        assertEquals(1, personalRows.size());
+        assertArrayEquals(personalDev, personalRows.getFirst().getDeviceId());
+        assertEquals(3L, repository.countFiltered(
+                LoginRecordFilter.builder().realmId("UniGraz").deviceId(sharedDev).build()));
+
+        // Distinct user counts (capped at threshold)
+        assertEquals(1, repository.countDistinctUsersForDevice(personalDev, 3));
+        assertEquals(3, repository.countDistinctUsersForDevice(sharedDev, 3));
+        assertEquals(2, repository.countDistinctUsersForDevice(sharedDev, 2));
+
+        // Clean device history (with and without age cutoff; flagged-only device does not qualify)
+        assertTrue(repository.hasCleanDeviceHistoryBefore("user-1", personalDev, null));
+        assertTrue(repository.hasCleanDeviceHistoryBefore("user-1", personalDev, base.plus(5, ChronoUnit.MINUTES)));
+        assertFalse(repository.hasCleanDeviceHistoryBefore("user-1", personalDev, base));
+        assertFalse(repository.hasCleanDeviceHistoryBefore("user-2", personalDev, null));
+        assertFalse(repository.hasCleanDeviceHistoryBefore("user-1", flaggedOnlyDev, null));
     }
 
     private static DeviceRepresentation device(String os, String osVersion, String browser, String deviceType, boolean mobile) {

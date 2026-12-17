@@ -149,4 +149,21 @@
             <column name="TIMESTAMP"/>
         </createIndex>
     </changeSet>
+
+    <changeSet id="geoaware-v2-device-id" author="geoaware">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <columnExists tableName="geoaware_login" columnName="DEVICE_ID"/>
+            </not>
+        </preConditions>
+
+        <addColumn tableName="geoaware_login">
+            <column name="DEVICE_ID" type="BINARY(16)"/>
+        </addColumn>
+
+        <createIndex indexName="idx_geoaware_login_device_user" tableName="geoaware_login">
+            <column name="DEVICE_ID"/>
+            <column name="USER_ID"/>
+        </createIndex>
+    </changeSet>
 </databaseChangeLog>

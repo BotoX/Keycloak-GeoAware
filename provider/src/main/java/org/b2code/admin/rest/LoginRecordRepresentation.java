@@ -1,6 +1,7 @@
 package org.b2code.admin.rest;
 
 import org.b2code.geoip.CountryResolver;
+import org.b2code.loginhistory.DeviceCookieHelper;
 import org.b2code.persistence.entity.AsnEntity;
 import org.b2code.persistence.entity.LoginRecordEntity;
 import org.b2code.persistence.entity.UserAgentEntity;
@@ -29,7 +30,8 @@ public record LoginRecordRepresentation(
         Boolean deviceIsMobile,
         boolean emailSent,
         int riskFlags,
-        List<String> riskFlagNames
+        List<String> riskFlagNames,
+        String deviceId
 ) {
 
     public static LoginRecordRepresentation fromEntity(LoginRecordEntity entity) {
@@ -67,7 +69,8 @@ public record LoginRecordRepresentation(
                 uaEntity != null ? uaEntity.getMobile() : null,
                 entity.isEmailSent(),
                 flags,
-                RiskFlags.toNames(flags)
+                RiskFlags.toNames(flags),
+                DeviceCookieHelper.formatHex(entity.getDeviceId())
         );
     }
 }

@@ -1,5 +1,6 @@
 package org.b2code.loginhistory;
 
+import org.b2code.TestJaxRsRuntimeDelegate;
 import org.b2code.geoip.GeoIpInfo;
 import org.b2code.geoip.GeoIpProvider;
 import org.b2code.persistence.entity.LoginRecordEntity;
@@ -10,6 +11,7 @@ import org.b2code.risk.NetworkClassification;
 import org.b2code.risk.NetworkIntelProvider;
 import org.b2code.risk.RiskFlags;
 import org.hibernate.exception.ConstraintViolationException;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.keycloak.events.Event;
@@ -32,6 +34,11 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class JpaLoginHistoryProviderTest {
+
+    @BeforeAll
+    static void initJaxRs() {
+        TestJaxRsRuntimeDelegate.install();
+    }
 
     private KeycloakSession outerSession;
     private KeycloakSessionFactory sessionFactory;
@@ -73,7 +80,7 @@ class JpaLoginHistoryProviderTest {
     @Test
     void retriesOnConcurrentDuplicateKeyAndSucceeds() {
         AtomicInteger calls = new AtomicInteger();
-        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt())).thenAnswer(inv -> {
+        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt(), any())).thenAnswer(inv -> {
             if (calls.incrementAndGet() == 1) {
                 throw new ConstraintViolationException(
                         "Duplicate entry",
@@ -95,14 +102,15 @@ class JpaLoginHistoryProviderTest {
                 any(DeviceRepresentation.class),
                 eq("Mozilla/5.0"),
                 eq(true),
-                eq(RiskFlags.NONE)
+                eq(RiskFlags.NONE),
+                isNull()
         );
     }
 
     @Test
     void retriesOnMariaDbDeadlockAndSucceeds() {
         AtomicInteger calls = new AtomicInteger();
-        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt())).thenAnswer(inv -> {
+        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt(), any())).thenAnswer(inv -> {
             if (calls.incrementAndGet() == 1) {
                 throw new RuntimeException(
                         "Deadlock",
@@ -119,25 +127,25 @@ class JpaLoginHistoryProviderTest {
 
     @Test
     void doesNotRetryNonConcurrencyExceptions() {
-        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt()))
+        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt(), any()))
                 .thenThrow(new IllegalStateException("Unexpected failure"));
 
         assertThrows(IllegalStateException.class,
                 () -> provider.track(new DeviceRepresentation(), "Mozilla/5.0", loginEvent(), false));
 
-        verify(txRepository, times(1)).recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt());
+        verify(txRepository, times(1)).recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt(), any());
     }
 
     @Test
     void rethrowsAfterExhaustingMaxAttempts() {
-        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt()))
+        when(txRepository.recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt(), any()))
                 .thenThrow(new RuntimeException(new SQLException("Duplicate", "23000")));
 
         assertThrows(RuntimeException.class,
                 () -> provider.track(new DeviceRepresentation(), "Mozilla/5.0", loginEvent(), false));
 
         verify(txRepository, times(JpaLoginHistoryProvider.MAX_RECORD_ATTEMPTS))
-                .recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt());
+                .recordLogin(any(), any(), any(), any(), any(), anyBoolean(), anyInt(), any());
     }
 
     @Test
@@ -172,7 +180,8 @@ class JpaLoginHistoryProviderTest {
                 any(DeviceRepresentation.class),
                 eq("Mozilla/5.0"),
                 eq(false),
-                eq(RiskFlags.IMPOSSIBLE_TRAVEL | RiskFlags.HOSTING)
+                eq(RiskFlags.IMPOSSIBLE_TRAVEL | RiskFlags.HOSTING),
+                isNull()
         );
     }
 
@@ -191,6 +200,43 @@ class JpaLoginHistoryProviderTest {
 
         assertFalse(provider.isUnknownLocation(), "Null/unmapped country must never trigger Unknown Location email storm");
         verify(txRepository, never()).hasCountryBeenUsed(any(), any());
+    }
+
+    @Test
+    void isUnknownDeviceChecksCookieSharedStatusAndCleanHistory() {
+        KeycloakContext ctx = outerSession.getContext();
+        org.keycloak.sessions.AuthenticationSessionModel authSession = mock(org.keycloak.sessions.AuthenticationSessionModel.class);
+        org.keycloak.models.UserModel user = mock(org.keycloak.models.UserModel.class);
+        jakarta.ws.rs.core.HttpHeaders headers = mock(jakarta.ws.rs.core.HttpHeaders.class);
+        org.keycloak.models.TokenManager tokens = mock(org.keycloak.models.TokenManager.class);
+        when(ctx.getAuthenticationSession()).thenReturn(authSession);
+        when(authSession.getAuthenticatedUser()).thenReturn(user);
+        when(user.getId()).thenReturn("user-1");
+        when(ctx.getRequestHeaders()).thenReturn(headers);
+        when(outerSession.tokens()).thenReturn(tokens);
+
+        // No cookie => unknown device
+        when(headers.getCookies()).thenReturn(java.util.Map.of());
+        assertTrue(provider.isUnknownDevice(0));
+
+        // Valid cookie with clean history and not shared => known device
+        String hexId = "0123456789abcdef0123456789abcdef";
+        byte[] rawId = DeviceCookieHelper.parseHex(hexId);
+        GeoAwareDeviceToken token = new GeoAwareDeviceToken(hexId, org.keycloak.common.util.Time.currentTime() + 3600L);
+        when(headers.getCookies()).thenReturn(java.util.Map.of(
+                DeviceCookieHelper.COOKIE_NAME, new jakarta.ws.rs.core.Cookie.Builder(DeviceCookieHelper.COOKIE_NAME).value("jwt").build()));
+        when(tokens.decode("jwt", GeoAwareDeviceToken.class)).thenReturn(token);
+        when(txRepository.countDistinctUsersForDevice(rawId, 3)).thenReturn(1);
+        when(txRepository.hasCleanDeviceHistoryBefore(eq("user-1"), eq(rawId), isNull())).thenReturn(true);
+        assertFalse(provider.isUnknownDevice(0));
+
+        // Shared kiosk PC (>= 3 users) => always unknown device
+        when(txRepository.countDistinctUsersForDevice(rawId, 3)).thenReturn(3);
+        assertTrue(provider.isUnknownDevice(0));
+
+        // When device cookies are disabled (days <= 0) => fail-open (false)
+        JpaLoginHistoryProvider disabled = new JpaLoginHistoryProvider(outerSession, 0, 3);
+        assertFalse(disabled.isUnknownDevice(0));
     }
 
     private static Event loginEvent() {

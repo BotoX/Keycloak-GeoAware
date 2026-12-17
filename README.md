@@ -7,8 +7,11 @@ Streamlined Keycloak extension targeting **Keycloak 26.8.x**, **MariaDB 10.11+**
 - **Offline Network Intelligence & Impossible Travel** (`geoaware-network-intel` / `file`):
   - Hot-reloads free local feeds from `/var/lib/GeoIP/` (Apple iCloud Private Relay official CSV, `X4BNet/lists_vpn` VPN & Datacenter CIDRs, plus optional custom `bad-asn-list.csv`) + built-in relay ASNs (Cloudflare WARP `AS13335`, Opera Browser VPN `AS205016`), configurable commercial VPN ASNs (default PacketHub / NordVPN `AS147049,AS141039`), and configurable trusted campus/VPN CIDRs & ASNs.
   - Detects physically impossible country jumps (`IMPOSSIBLE_TRAVEL`) using conservative minimum border-to-border country distances and a commercial-jet speed limit (`900 km/h`, `500 km` min distance, `24h` max lookback, 50-login lookback depth), combined with historical familiarity (suppresses regional roaming SIMs `< 3000 km` with clean >24h country history, and suppresses intercontinental `≥ 3000 km` jumps only when both the device **and** the exact non-hosting, non-VPN ASN have clean >24h history in that country) and same-device vs. different-device awareness (relaxes unfamiliar regional `< 1500 km` hops on the exact same browser/User-Agent). Physical campus networks (`trusted-cidrs` / `trusted-asns`) remain valid physical location anchors while institutional VPN pools (`trusted-vpn-cidrs`), privacy relays, residential ignored target countries (default `AT`), and commercial VPNs (tagged `VPN` separately) are excluded. Hosting/VPS/datacenter jumps are never suppressed by familiarity, User-Agent match, or ignored target countries.
+- **Stateless Browser-Continuity Cookie (`GEOAWARE_DEVICE`)**:
+  - Issues a single anonymous, 128-bit random browser ID signed with Keycloak's internal realm key (`HttpOnly`, `Secure`, `SameSite=None` on HTTPS / `Lax` on HTTP, default 90-day sliding TTL; completely decoupled from MFA bypass).
+  - Replaces frozen User-Agent collisions with cryptographic browser matching in impossible-travel detection, survives browser auto-updates, automatically detects shared/kiosk PCs (default `>= 3` distinct users on one cookie), and powers `geoaware-condition-unknown-device` plus clickable Device ID filtering in the Admin Console.
 - **Minimized, normalized database schema**:
-  - `geoaware_login` (`BIGINT UNSIGNED` PK, `USER_ID` FK with `ON DELETE CASCADE`, `TIMESTAMP`, `IP_ADDRESS`, `COUNTRY_CODE CHAR(2)`, `ASN` FK, `USER_AGENT_ID` FK, `EMAIL_SENT`, `RISK_FLAGS SMALLINT UNSIGNED` bitmask)
+  - `geoaware_login` (`BIGINT UNSIGNED` PK, `USER_ID` FK with `ON DELETE CASCADE`, `TIMESTAMP`, `IP_ADDRESS`, `COUNTRY_CODE CHAR(2)`, `ASN` FK, `USER_AGENT_ID` FK, `EMAIL_SENT`, `RISK_FLAGS SMALLINT UNSIGNED` bitmask, `DEVICE_ID BINARY(16)` nullable)
   - `geoaware_user_agent` (deduplicated raw `User-Agent` up to 512 chars via SHA-256 `UA_HASH` + parsed device metadata)
   - `geoaware_asn` (deduplicated 32-bit unsigned `ASN` + `AS_DOMAIN` + `AS_NAME`)
   - Scheduled cleanup task removes expired login records (default 30 days / `720` hours) and prunes unreferenced `geoaware_user_agent` / `geoaware_asn` rows.
@@ -16,6 +19,7 @@ Streamlined Keycloak extension targeting **Keycloak 26.8.x**, **MariaDB 10.11+**
   - `geoaware-login-tracker` (Event listener tracking `LOGIN` events with network classification & impossible travel detection)
   - `geoaware-ip` (`Unknown location` / `Always` / `Never` condition; `Log` and `Notification email (IP)` actions)
   - `geoaware-condition-unknown-location` (Conditional authenticator with optional `negate`)
+  - `geoaware-condition-unknown-device` (Step-up MFA conditional authenticator matching browsers without a recognized, non-shared `GEOAWARE_DEVICE` cookie with prior clean login history)
   - `geoaware-condition-impossible-travel` (Step-up MFA conditional authenticator for impossible travel, with optional triggers on commercial VPN or hosting/VPS networks)
   - `geoaware-condition-country` (Step-up MFA conditional authenticator matching logins outside a configurable allowed-country list, e.g. `AT,DE,CH,SI,IT,HU,SK,CZ`)
 - **Admin Console UI (`GeoAware` User Tab + Realm-Wide Page)**:
@@ -38,6 +42,9 @@ spi-geoaware-geoip--ipinfo-file--db-path=/var/lib/GeoIP
 # spi-geoaware-geoip--ipinfo-file--reload-check-interval-seconds=300
 spi-geoaware-login-history--jpa--retention-hours=720
 spi-geoaware-login-history--jpa--cleanup-interval-minutes=5
+# Optional browser-continuity cookie tuning (defaults shown; set days=0 to disable):
+# spi-geoaware-login-history--jpa--device-cookie-days=90
+# spi-geoaware-login-history--jpa--shared-device-user-threshold=3
 
 # Optional network intelligence & impossible travel tuning (defaults shown):
 # spi-geoaware-network-intel--file--data-path=/var/lib/GeoIP
@@ -81,7 +88,7 @@ mariadb KeycloakDS < migration/migrate-v1-to-v2.sql
 ```
 Verify `v1_login_count = v2_login_count` in the output, start Keycloak with the v2 JAR, and drop the legacy table (`DROP TABLE geoaware_login_record;`).
 
-Existing v2 databases are automatically upgraded with `RISK_FLAGS` via the guarded Liquibase changeset `geoaware-v2-risk-flags` (`ALGORITHM=INSTANT` on MariaDB 10.11+).
+Existing v2 databases are automatically upgraded with `RISK_FLAGS` (`geoaware-v2-risk-flags`), realm indexes (`geoaware-v2-realm-indexes`), and `DEVICE_ID` (`geoaware-v2-device-id`, `ALGORITHM=INSTANT` column add + online index on MariaDB 10.11+) via guarded Liquibase changesets.
 
 ### Backfilling `RISK_FLAGS` on Existing v2 Data
 After running `update-ipinfo-lite.sh` to populate `/var/lib/GeoIP/`, you can backfill historical rows using the standalone Python 3 script (zero external pip dependencies):

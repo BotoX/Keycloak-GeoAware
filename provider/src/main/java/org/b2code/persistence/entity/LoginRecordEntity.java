@@ -32,7 +32,8 @@ import java.time.Instant;
                 @Index(name = "idx_geoaware_login_risk_time", columnList = "RISK_FLAGS,TIMESTAMP"),
                 @Index(name = "idx_geoaware_login_email_time", columnList = "EMAIL_SENT,TIMESTAMP"),
                 @Index(name = "idx_geoaware_login_ip_time", columnList = "IP_ADDRESS,TIMESTAMP"),
-                @Index(name = "idx_geoaware_login_country_time", columnList = "COUNTRY_CODE,TIMESTAMP")
+                @Index(name = "idx_geoaware_login_country_time", columnList = "COUNTRY_CODE,TIMESTAMP"),
+                @Index(name = "idx_geoaware_login_device_user", columnList = "DEVICE_ID,USER_ID")
         }
 )
 public class LoginRecordEntity {
@@ -70,4 +71,7 @@ public class LoginRecordEntity {
 
     @Column(name = "RISK_FLAGS", nullable = false)
     private int riskFlags;
+
+    @Column(name = "DEVICE_ID", length = 16, columnDefinition = "BINARY(16)")
+    private byte[] deviceId;
 }

@@ -658,6 +658,7 @@ const FILTER_LABELS = {
   search: "Search",
   emailSent: "Notification",
   riskFlag: "Risk flag",
+  deviceId: "Device ID",
 };
 
 const RISK_FLAG_LABELS = {
@@ -819,6 +820,7 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
       search: "",
       emailSent: "",
       riskFlag: "",
+      deviceId: "",
     };
   }
 
@@ -1556,6 +1558,17 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
           onInput: (e) => { this._draftFilters.asn = e.target.value; },
         }),
 
+        h("label", { for: `${idPrefix}-device` }, "Device ID"),
+        h("input", {
+          id: `${idPrefix}-device`,
+          type: "text",
+          className: "ga-input",
+          maxlength: "32",
+          placeholder: "32-char hex browser ID",
+          value: this._draftFilters.deviceId,
+          onInput: (e) => { this._draftFilters.deviceId = e.target.value; },
+        }),
+
         h("label", { for: `${idPrefix}-from` }, "Date (from)"),
         h("input", {
           id: `${idPrefix}-from`,
@@ -1917,6 +1930,15 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
               : item.federationName)
           : null;
 
+        const deviceDetailNode = item.deviceId
+          ? h("button", {
+              type: "button",
+              className: "ga-pivot-btn ga-mono",
+              title: `Filter all logins from browser ${item.deviceId}`,
+              onClick: () => this._pivotFilter("deviceId", item.deviceId),
+            }, item.deviceId)
+          : "—";
+
         const detailRow = h("tr", { className: "pf-v5-c-table__tr pf-v5-c-table__expandable-row pf-m-expanded" },
           h("td", { className: "pf-v5-c-table__td", colspan: colSpan },
             h("div", { className: detailsBoxClass },
@@ -1928,6 +1950,7 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
                 ...this._renderDetailGroup("ASN", asnDetailNode),
                 ...this._renderDetailGroup("AS Domain", item.asDomain || "—"),
                 ...this._renderDetailGroup("AS Name", item.asName || "—"),
+                ...this._renderDetailGroup("Device ID", deviceDetailNode),
                 ...this._renderDetailGroup("User-Agent", uaText, uaClass),
                 ...this._renderDetailGroup("OS", [item.deviceOs, item.deviceOsVersion].filter(Boolean).join(" ") || "—"),
                 ...this._renderDetailGroup("Browser", item.deviceBrowser || "—"),

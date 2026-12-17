@@ -99,4 +99,30 @@ class StepUpConditionsTest {
         when(intel.classify(usGeo)).thenReturn(new NetworkClassification(false, false, true, false, false));
         assertFalse(CountryConditionalAuthenticator.SINGLETON.matchCondition(ctx));
     }
+
+    @Test
+    void unknownDeviceConditionDelegatesMinAgeAndSupportsNegate() {
+        AuthenticationFlowContext ctx = mock(AuthenticationFlowContext.class);
+        KeycloakSession session = mock(KeycloakSession.class);
+        LoginHistoryProvider loginHistory = mock(LoginHistoryProvider.class);
+        AuthenticatorConfigModel configModel = new AuthenticatorConfigModel();
+        configModel.setConfig(Map.of(
+                UnknownDeviceConditionalAuthenticator.MIN_AGE_HOURS_CONFIG_KEY, "24",
+                UnknownDeviceConditionalAuthenticator.NEGATE_CONFIG_KEY, "false"
+        ));
+
+        when(ctx.getSession()).thenReturn(session);
+        when(ctx.getAuthenticatorConfig()).thenReturn(configModel);
+        when(session.getProvider(LoginHistoryProvider.class)).thenReturn(loginHistory);
+        when(loginHistory.isUnknownDevice(24)).thenReturn(true);
+
+        assertTrue(UnknownDeviceConditionalAuthenticator.SINGLETON.matchCondition(ctx));
+        verify(loginHistory).isUnknownDevice(24);
+
+        configModel.setConfig(Map.of(
+                UnknownDeviceConditionalAuthenticator.MIN_AGE_HOURS_CONFIG_KEY, "24",
+                UnknownDeviceConditionalAuthenticator.NEGATE_CONFIG_KEY, "true"
+        ));
+        assertFalse(UnknownDeviceConditionalAuthenticator.SINGLETON.matchCondition(ctx));
+    }
 }
