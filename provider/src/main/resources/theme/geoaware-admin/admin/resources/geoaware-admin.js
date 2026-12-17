@@ -363,6 +363,12 @@ function writeStoredPageSize(size) {
   }
 }
 
+function extractDownloadFilename(response, fallback) {
+  const header = response.headers.get("content-disposition") || "";
+  const match = header.match(/filename="([^"]+)"/i) || header.match(/filename=([^;\s]+)/i);
+  return match && match[1] ? match[1] : fallback;
+}
+
 const DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
   year: "numeric",
   month: "short",
@@ -387,6 +393,7 @@ class GeoAwareUserLoginsElement extends HTMLElement {
     this._first = 0;
     this._max = readStoredPageSize();
     this._loading = false;
+    this._exporting = false;
     this._error = null;
     this._dropdownOpen = false;
     this._expandedIds = new Set();
@@ -526,6 +533,64 @@ class GeoAwareUserLoginsElement extends HTMLElement {
         this._loading = false;
         this._render();
       }
+    }
+  }
+
+  async _exportCsv() {
+    if (this._exporting || !this._realm || !this._userId) return;
+    this._exporting = true;
+    this._error = null;
+    this._render();
+
+    try {
+      const token = await this._getAccessToken();
+      if (!token) {
+        throw new Error("Admin access token is not yet available. Click Refresh to retry.");
+      }
+
+      const params = new URLSearchParams();
+      for (const [key, value] of Object.entries(this._filters)) {
+        if (value && value.trim()) {
+          params.set(key, value.trim());
+        }
+      }
+
+      const query = params.toString();
+      const url = `${this._adminBaseUrl}/admin/realms/${encodeURIComponent(this._realm)}/geoaware/users/${encodeURIComponent(this._userId)}/logins/export${query ? `?${query}` : ""}`;
+      const response = await fetch(url, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "text/csv",
+        },
+      });
+
+      if (!response.ok) {
+        let message = `Export failed (${response.status})`;
+        try {
+          const body = await response.json();
+          if (body?.errorMessage) message = body.errorMessage;
+          else if (body?.error) message = body.error;
+        } catch {
+          // ignore non-JSON error body
+        }
+        throw new Error(message);
+      }
+
+      const blob = await response.blob();
+      const filename = extractDownloadFilename(response, `geoaware-logins-${this._userId}.csv`);
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch (err) {
+      this._error = err?.message || "Failed to export GeoAware login records.";
+    } finally {
+      this._exporting = false;
+      this._render();
     }
   }
 
@@ -1080,7 +1145,18 @@ class GeoAwareUserLoginsElement extends HTMLElement {
               this._eventsCache.clear();
               this._fetchLogins();
             },
-          }, "Refresh")
+          }, "Refresh"),
+          h("button", {
+            type: "button",
+            className: "pf-v5-c-button pf-m-secondary",
+            disabled: this._loading || this._exporting || this._total === 0,
+            title: this._activeFilterEntries().length > 0
+              ? "Export all matching login records as CSV"
+              : "Export all login records for this user as CSV",
+            onClick: () => this._exportCsv(),
+          }, this._exporting
+            ? "Exporting…"
+            : (this._activeFilterEntries().length > 0 ? "Export CSV (filtered)" : "Export CSV"))
         ),
         h("div", { className: "ga-toolbar-right" }, this._renderPagination())
       ),
