@@ -10,6 +10,7 @@ public record UserLoginSummary(
         long hostingCount,
         long relayCount,
         long sharedDeviceCount,
+        long preMfaAttemptCount,
         List<String> countries
 ) {
     public UserLoginSummary(
@@ -21,6 +22,19 @@ public record UserLoginSummary(
             long relayCount,
             List<String> countries
     ) {
-        this(totalLogins, emailSentCount, impossibleTravelCount, vpnCount, hostingCount, relayCount, 0L, countries);
+        this(totalLogins, emailSentCount, impossibleTravelCount, vpnCount, hostingCount, relayCount, 0L, 0L, countries);
+    }
+
+    public UserLoginSummary(
+            long totalLogins,
+            long emailSentCount,
+            long impossibleTravelCount,
+            long vpnCount,
+            long hostingCount,
+            long relayCount,
+            long sharedDeviceCount,
+            List<String> countries
+    ) {
+        this(totalLogins, emailSentCount, impossibleTravelCount, vpnCount, hostingCount, relayCount, sharedDeviceCount, 0L, countries);
     }
 }

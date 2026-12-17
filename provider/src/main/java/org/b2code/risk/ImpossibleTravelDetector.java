@@ -284,7 +284,8 @@ public final class ImpossibleTravelDetector {
             boolean suppressOnVpn
     ) {
         int flags = prev.getRiskFlags();
-        if (RiskFlags.hasFlag(flags, RiskFlags.RELAY)) {
+        if (RiskFlags.hasFlag(flags, RiskFlags.PRE_MFA_ATTEMPT)
+                || RiskFlags.hasFlag(flags, RiskFlags.RELAY)) {
             return true;
         }
         if (suppressOnVpn && RiskFlags.hasFlag(flags, RiskFlags.VPN)) {

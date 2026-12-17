@@ -4,7 +4,11 @@ import jakarta.ws.rs.core.HttpHeaders;
 import org.b2code.geoip.GeoIpInfo;
 import org.b2code.geoip.GeoIpProvider;
 import org.b2code.loginhistory.LoginHistoryProvider;
+import org.b2code.loginhistory.PreMfaAttemptRecorder;
 import org.b2code.mail.EmailHelper;
+import org.b2code.risk.ImpossibleTravelDetector;
+import org.b2code.risk.NetworkClassification;
+import org.b2code.risk.NetworkIntelProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.keycloak.authentication.AuthenticationFlowContext;
@@ -12,7 +16,6 @@ import org.keycloak.common.ClientConnection;
 import org.keycloak.device.DeviceRepresentationProvider;
 import org.keycloak.email.EmailTemplateProvider;
 import org.keycloak.events.EventBuilder;
-import org.keycloak.events.EventType;
 import org.keycloak.locale.LocaleSelectorProvider;
 import org.keycloak.models.AuthenticatorConfigModel;
 import org.keycloak.models.ClientModel;
@@ -47,13 +50,13 @@ class IpAuthenticatorTest {
     @Mock private UserModel user;
     @Mock private LoginHistoryProvider loginHistoryProvider;
     @Mock private GeoIpProvider geoIpProvider;
+    @Mock private NetworkIntelProvider networkIntelProvider;
     @Mock private DeviceRepresentationProvider deviceProvider;
     @Mock private EmailTemplateProvider emailTemplateProvider;
     @Mock private EventBuilder originalEvent;
-    @Mock private EventBuilder clonedEvent;
 
     @Test
-    void executesLogAndEmailActionsWithRetentionAndLookbackParams() throws Exception {
+    void executesLogAndEmailActionsWithEnrichedParamsAndRecordsPreMfaAttempt() throws Exception {
         AuthenticatorConfigModel cfgModel = new AuthenticatorConfigModel();
         cfgModel.setAlias("mybrowser user form GeoAware IP");
         cfgModel.setConfig(Map.of(
@@ -64,9 +67,10 @@ class IpAuthenticatorTest {
         device.setBrowser("Chrome/130.0.0");
         device.setOs("Windows");
         device.setOsVersion("10");
-        device.setDevice("Other");
+        device.setDevice("Desktop");
+        device.setMobile(false);
 
-        GeoIpInfo geoInfo = new GeoIpInfo("193.170.1.5", "AT", "Austria", 1205L, "uni-graz.at", "University of Graz");
+        GeoIpInfo geoInfo = new GeoIpInfo("193.170.1.5", "US", "United States", 8075L, "microsoft.com", "Microsoft Corporation");
 
         when(flowContext.getAuthenticatorConfig()).thenReturn(cfgModel);
         when(flowContext.getConnection()).thenReturn(connection);
@@ -80,9 +84,15 @@ class IpAuthenticatorTest {
         when(user.getEmail()).thenReturn("jdoe@uni-graz.at");
         when(realm.getName()).thenReturn("UniGraz");
         when(authSession.getClient()).thenReturn(client);
-        when(client.getClientId()).thenReturn("test-client");
+        when(client.getClientId()).thenReturn("https_webmail.uni-graz.at");
+        when(client.getName()).thenReturn("Webmail");
         when(authSession.getAuthNote(LocaleSelectorProvider.USER_REQUEST_LOCALE)).thenReturn("en");
         when(authSession.getAuthNote(UnknownLocationConditionalAuthenticator.LOOKBACK_DAYS_AUTH_NOTE)).thenReturn("30");
+        when(authSession.getAuthNote(ImpossibleTravelConditionalAuthenticator.TRAVEL_PREV_COUNTRY_AUTH_NOTE)).thenReturn("AT");
+        when(authSession.getAuthNote(ImpossibleTravelConditionalAuthenticator.TRAVEL_DELTA_SECONDS_AUTH_NOTE)).thenReturn("720");
+        when(authSession.getAuthNote(ImpossibleTravelConditionalAuthenticator.TRAVEL_DISTANCE_KM_AUTH_NOTE)).thenReturn("5383");
+        when(authSession.getAuthNote(ImpossibleTravelConditionalAuthenticator.TRAVEL_SPEED_KMH_AUTH_NOTE)).thenReturn("26915");
+        when(authSession.getAuthNote(ImpossibleTravelConditionalAuthenticator.TRAVEL_SAME_DEVICE_AUTH_NOTE)).thenReturn("false");
 
         when(session.getContext()).thenReturn(kcContext);
         when(kcContext.getRequestHeaders()).thenReturn(headers);
@@ -91,18 +101,16 @@ class IpAuthenticatorTest {
 
         when(session.getProvider(LoginHistoryProvider.class)).thenReturn(loginHistoryProvider);
         when(session.getProvider(GeoIpProvider.class)).thenReturn(geoIpProvider);
+        when(session.getProvider(NetworkIntelProvider.class)).thenReturn(networkIntelProvider);
         when(session.getProvider(DeviceRepresentationProvider.class)).thenReturn(deviceProvider);
         when(session.getProvider(EmailTemplateProvider.class)).thenReturn(emailTemplateProvider);
 
+        when(loginHistoryProvider.hasRecentAlertEmail("user-1", "193.170.1.5", null, "US", 60)).thenReturn(false);
         when(loginHistoryProvider.getRetentionDays()).thenReturn(90);
         when(geoIpProvider.getIpInfo("193.170.1.5")).thenReturn(geoInfo);
+        when(networkIntelProvider.classify(geoInfo))
+                .thenReturn(new NetworkClassification(false, false, false, false, true));
         when(deviceProvider.deviceRepresentation()).thenReturn(device);
-
-        when(originalEvent.clone()).thenReturn(clonedEvent);
-        when(clonedEvent.event(any())).thenReturn(clonedEvent);
-        when(clonedEvent.user(any(UserModel.class))).thenReturn(clonedEvent);
-        when(clonedEvent.ipAddress(anyString())).thenReturn(clonedEvent);
-        when(clonedEvent.detail(anyString(), anyString())).thenReturn(clonedEvent);
 
         when(emailTemplateProvider.setRealm(realm)).thenReturn(emailTemplateProvider);
         when(emailTemplateProvider.setUser(user)).thenReturn(emailTemplateProvider);
@@ -110,15 +118,10 @@ class IpAuthenticatorTest {
 
         new IpAuthenticator(session).authenticate(flowContext);
 
-        // Verify LogAction emitted SEND_VERIFY_EMAIL event with default alias as condition label
-        verify(clonedEvent).event(EventType.SEND_VERIFY_EMAIL);
-        verify(clonedEvent).detail("condition", "mybrowser user form GeoAware IP");
-        verify(clonedEvent).detail("country_code", "AT");
-        verify(clonedEvent).detail("asn", "AS1205");
-        verify(clonedEvent).detail("userAgent", "Mozilla/5.0 StudoBrowser/5.0");
-        verify(clonedEvent).success();
+        // LogAction must NOT emit fake SEND_VERIFY_EMAIL events anymore
+        verify(originalEvent, never()).clone();
 
-        // Verify EmailHelper sent template with all variables including retention_days & lookback_days
+        // Verify EmailHelper sent template with all enriched variables
         @SuppressWarnings("unchecked")
         ArgumentCaptor<Map<String, Object>> paramsCaptor = ArgumentCaptor.forClass(Map.class);
         verify(emailTemplateProvider).send(
@@ -128,24 +131,83 @@ class IpAuthenticatorTest {
                 paramsCaptor.capture()
         );
         Map<String, Object> params = paramsCaptor.getValue();
-        assertEquals("Austria", params.get("country"));
-        assertEquals("AT", params.get("country_code"));
-        assertEquals("AS1205", params.get("asn"));
-        assertEquals("uni-graz.at", params.get("as_domain"));
-        assertEquals("University of Graz", params.get("as_name"));
+        assertEquals("United States", params.get("country"));
+        assertEquals("Vereinigte Staaten", params.get("country_de"));
+        assertEquals("US", params.get("country_code"));
+        assertEquals("AS8075", params.get("asn"));
+        assertEquals("microsoft.com", params.get("as_domain"));
+        assertEquals("Microsoft Corporation", params.get("as_name"));
         assertEquals("Chrome/130.0.0", params.get("browser"));
         assertEquals("Windows 10", params.get("os"));
+        assertEquals("Windows", params.get("os_name"));
+        assertEquals("10", params.get("os_version"));
+        assertEquals("Desktop", params.get("device_type"));
+        assertEquals(false, params.get("is_mobile"));
         assertEquals("Mozilla/5.0 StudoBrowser/5.0", params.get("userAgent"));
         assertEquals("193.170.1.5", params.get("ip"));
         assertEquals(90, params.get("retention_days"));
         assertEquals(30, params.get("lookback_days"));
+        assertEquals(true, params.get("is_hosting"));
+        assertEquals(false, params.get("is_vpn"));
+        assertEquals("Hosting/VPS", params.get("network_type"));
+        assertEquals(true, params.get("is_impossible_travel"));
+        assertEquals("AT", params.get("prev_country_code"));
+        assertEquals("Austria", params.get("prev_country"));
+        assertEquals("Österreich", params.get("prev_country_de"));
+        assertEquals(12L, params.get("travel_minutes"));
+        assertEquals(5383L, params.get("travel_distance_km"));
+        assertEquals(26915L, params.get("travel_speed_kmh"));
+        assertEquals(false, params.get("travel_same_device"));
+        assertEquals("https_webmail.uni-graz.at", params.get("client_id"));
+        assertEquals("Webmail", params.get("client_name"));
         assertNotNull(params.get("date"));
 
-        // Locale note must be stripped during send and restored afterward, and emailSent markers set
+        // Locale note stripped & restored, emailSent & preMfa marker set, and attempt persisted (no active tx in test)
         verify(authSession).removeAuthNote(LocaleSelectorProvider.USER_REQUEST_LOCALE);
         verify(authSession).setAuthNote(LocaleSelectorProvider.USER_REQUEST_LOCALE, "en");
         verify(authSession).setAuthNote(IpAuthenticator.EMAIL_SENT_AUTH_NOTE, "true");
+        verify(authSession).setAuthNote(eq(PreMfaAttemptRecorder.PRE_MFA_MARKERS_AUTH_NOTE), endsWith("|193.170.1.5"));
+        verify(loginHistoryProvider).recordPreMfaAttempt(
+                eq("user-1"),
+                any(),
+                eq(geoInfo),
+                eq(device),
+                eq("Mozilla/5.0 StudoBrowser/5.0"),
+                isNull(),
+                eq(true));
         verify(originalEvent).detail(IpAuthenticator.EVENT_DETAIL_EMAIL_SENT, "true");
+        verify(flowContext).success();
+    }
+
+    @Test
+    void suppressesDuplicateAlertEmailDuringCooldownWindow() throws Exception {
+        AuthenticatorConfigModel cfgModel = new AuthenticatorConfigModel();
+        cfgModel.setConfig(Map.of(
+                IpAuthenticator.ACTION_CONFIG_KEY, IpAuthenticator.ACTION_SEND_EMAIL,
+                IpAuthenticator.EMAIL_COOLDOWN_MINUTES_CONFIG_KEY, "60"
+        ));
+
+        GeoIpInfo geoInfo = new GeoIpInfo("185.10.20.30", "RU", "Russia", 12345L, "example.ru", "Example RU");
+
+        when(flowContext.getAuthenticatorConfig()).thenReturn(cfgModel);
+        when(flowContext.getConnection()).thenReturn(connection);
+        when(flowContext.getUser()).thenReturn(user);
+        when(flowContext.getAuthenticationSession()).thenReturn(authSession);
+        when(connection.getRemoteAddr()).thenReturn("185.10.20.30");
+        when(user.getId()).thenReturn("user-1");
+
+        when(session.getContext()).thenReturn(kcContext);
+        when(kcContext.getRequestHeaders()).thenReturn(headers);
+        when(session.getProvider(LoginHistoryProvider.class)).thenReturn(loginHistoryProvider);
+        when(session.getProvider(GeoIpProvider.class)).thenReturn(geoIpProvider);
+        when(session.getProvider(DeviceRepresentationProvider.class)).thenReturn(deviceProvider);
+        when(geoIpProvider.getIpInfo("185.10.20.30")).thenReturn(geoInfo);
+        when(loginHistoryProvider.hasRecentAlertEmail("user-1", "185.10.20.30", null, "RU", 60)).thenReturn(true);
+
+        new IpAuthenticator(session).authenticate(flowContext);
+
+        verifyNoInteractions(emailTemplateProvider);
+        verify(loginHistoryProvider, never()).recordPreMfaAttempt(any(), any(), any(), any(), any(), any(), anyBoolean());
         verify(flowContext).success();
     }
 
@@ -156,7 +218,9 @@ class IpAuthenticatorTest {
                 IpAuthenticator.ACTION_CONFIG_KEY, "Log##Notification email (IP)",
                 IpAuthenticator.LOG_LABEL_CONFIG_KEY, "Impossible travel",
                 IpAuthenticator.EMAIL_TEMPLATE_CONFIG_KEY, "impossible-travel.ftl",
-                IpAuthenticator.EMAIL_SUBJECT_KEY_CONFIG_KEY, "impossibleTravelSubject"
+                IpAuthenticator.EMAIL_SUBJECT_KEY_CONFIG_KEY, "impossibleTravelSubject",
+                IpAuthenticator.EMAIL_COOLDOWN_MINUTES_CONFIG_KEY, "0",
+                IpAuthenticator.RECORD_PRE_MFA_ATTEMPT_CONFIG_KEY, "false"
         ));
 
         GeoIpInfo geoInfo = new GeoIpInfo("193.170.1.5", "US", "United States", 1205L, "example.com", "Example");
@@ -179,23 +243,18 @@ class IpAuthenticatorTest {
         when(kcContext.getAuthenticationSession()).thenReturn(authSession);
         when(session.getProvider(LoginHistoryProvider.class)).thenReturn(loginHistoryProvider);
         when(session.getProvider(GeoIpProvider.class)).thenReturn(geoIpProvider);
+        when(session.getProvider(NetworkIntelProvider.class)).thenReturn(null);
         when(session.getProvider(DeviceRepresentationProvider.class)).thenReturn(deviceProvider);
         when(session.getProvider(EmailTemplateProvider.class)).thenReturn(emailTemplateProvider);
 
         when(loginHistoryProvider.getRetentionDays()).thenReturn(90);
+        when(loginHistoryProvider.evaluateImpossibleTravel(0)).thenReturn(ImpossibleTravelDetector.DetectionResult.NONE);
         when(geoIpProvider.getIpInfo("193.170.1.5")).thenReturn(geoInfo);
-        when(originalEvent.clone()).thenReturn(clonedEvent);
-        when(clonedEvent.event(any())).thenReturn(clonedEvent);
-        when(clonedEvent.user(any(UserModel.class))).thenReturn(clonedEvent);
-        when(clonedEvent.ipAddress(anyString())).thenReturn(clonedEvent);
-        when(clonedEvent.detail(anyString(), anyString())).thenReturn(clonedEvent);
         when(emailTemplateProvider.setRealm(realm)).thenReturn(emailTemplateProvider);
         when(emailTemplateProvider.setUser(user)).thenReturn(emailTemplateProvider);
         when(emailTemplateProvider.setAuthenticationSession(authSession)).thenReturn(emailTemplateProvider);
 
         new IpAuthenticator(session).authenticate(flowContext);
-
-        verify(clonedEvent).detail("condition", "Impossible travel");
 
         @SuppressWarnings("unchecked")
         ArgumentCaptor<Map<String, Object>> paramsCaptor = ArgumentCaptor.forClass(Map.class);
@@ -207,6 +266,8 @@ class IpAuthenticatorTest {
         );
         assertEquals(90, paramsCaptor.getValue().get("retention_days"));
         assertEquals(90, paramsCaptor.getValue().get("lookback_days"));
+        verify(loginHistoryProvider, never()).hasRecentAlertEmail(any(), any(), any(), any(), anyInt());
+        verify(loginHistoryProvider, never()).recordPreMfaAttempt(any(), any(), any(), any(), any(), any(), anyBoolean());
         verify(flowContext).success();
     }
 

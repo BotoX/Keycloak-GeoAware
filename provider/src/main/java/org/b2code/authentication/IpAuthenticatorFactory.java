@@ -59,6 +59,20 @@ public class IpAuthenticatorFactory extends ServerInfoAwareFactory implements Au
             .type(ProviderConfigProperty.STRING_TYPE)
             .defaultValue("")
             .add()
+            .property()
+            .name(IpAuthenticator.EMAIL_COOLDOWN_MINUTES_CONFIG_KEY)
+            .label("Email cooldown (minutes)")
+            .helpText("Suppress duplicate alert emails for the same user from the same IP address (or the same browser cookie in the same country) within this many minutes. Set to 0 to disable.")
+            .type(ProviderConfigProperty.STRING_TYPE)
+            .defaultValue(String.valueOf(IpAuthenticator.DEFAULT_EMAIL_COOLDOWN_MINUTES))
+            .add()
+            .property()
+            .name(IpAuthenticator.RECORD_PRE_MFA_ATTEMPT_CONFIG_KEY)
+            .label("Record pre-MFA alert attempt")
+            .helpText("Record a PRE_MFA_ATTEMPT row in GeoAware when an alert email is sent and the flow pauses for MFA or fails downstream. Skipped if login completes in the same request, replaced by the final login row if MFA succeeds, and preserved if MFA fails or is abandoned so the alert stays auditable and enforces the email cooldown.")
+            .type(ProviderConfigProperty.BOOLEAN_TYPE)
+            .defaultValue("true")
+            .add()
             .build();
 
     @Override

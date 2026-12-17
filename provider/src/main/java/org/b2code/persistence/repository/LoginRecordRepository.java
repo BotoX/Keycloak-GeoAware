@@ -49,6 +49,38 @@ public interface LoginRecordRepository extends Provider {
             byte[] deviceId
     );
 
+    /**
+     * Returns true when an alert email was already recorded for {@code userId} at or after
+     * {@code since} from the same {@code ipAddress}, or from the same {@code deviceId} within
+     * the same {@code countryCode}. Used to suppress duplicate pre-MFA/retry alert emails.
+     */
+    default boolean hasRecentAlertEmail(
+            String userId,
+            String ipAddress,
+            byte[] deviceId,
+            String countryCode,
+            Instant since
+    ) {
+        return false;
+    }
+
+    /**
+     * Deletes a previously recorded {@link RiskFlags#PRE_MFA_ATTEMPT} stub row when the
+     * authentication session finishes and is replaced by the final completed login record.
+     */
+    default boolean deletePreMfaRecordById(Long recordId, String userId) {
+        return false;
+    }
+
+    /**
+     * Deletes previously recorded {@link RiskFlags#PRE_MFA_ATTEMPT} stub row(s) matching
+     * {@code userId}, whole-second {@code time}, and optional {@code ipAddress} when the
+     * authentication session finishes and is replaced by the final completed login record.
+     */
+    default int deletePreMfaAttempt(String userId, Instant time, String ipAddress) {
+        return 0;
+    }
+
     boolean hasCountryBeenUsed(String userId, String countryCode);
 
     /**

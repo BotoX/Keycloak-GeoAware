@@ -778,6 +778,70 @@ class JpaLoginRecordRepositoryTest {
         return d;
     }
 
+    @Test
+    void preMfaAttemptsEnforceCooldownDoNotPoisonKnownCountriesAndCanBeReplaced() {
+        Instant base = Instant.parse("2026-12-17T12:00:00Z");
+        byte[] devA = org.b2code.loginhistory.DeviceCookieHelper.parseHex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        byte[] devB = org.b2code.loginhistory.DeviceCookieHelper.parseHex("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+        LoginRecordEntity preMfa = inTxReturn(() -> repository.recordLogin(
+                "user-1",
+                base,
+                new GeoIpInfo("185.10.20.30", "RU", "Russia", 12345L, "isp.ru", "ISP RU"),
+                null,
+                "Chrome/130",
+                true,
+                RiskFlags.PRE_MFA_ATTEMPT | RiskFlags.HOSTING,
+                devA));
+        em.clear();
+
+        // Pre-MFA attempt must NOT count as a known country or clean familiarity or shared device
+        assertFalse(repository.hasCountryBeenUsed("user-1", "RU"));
+        assertFalse(repository.hasCountryBeenUsedSince("user-1", "RU", base.minus(1, ChronoUnit.DAYS)));
+        assertFalse(repository.hasCleanCountryHistoryBefore("user-1", "RU", base.plus(2, ChronoUnit.DAYS)));
+        assertEquals(0, repository.countDistinctUsersForDevice(devA, 2));
+
+        // Summary counts the pre-MFA attempt and alert email, but excludes RU from known countries
+        UserLoginSummary summary = repository.summarizeUser("user-1");
+        assertEquals(1L, summary.totalLogins());
+        assertEquals(1L, summary.emailSentCount());
+        assertEquals(1L, summary.preMfaAttemptCount());
+        assertTrue(summary.countries().isEmpty());
+
+        // Cooldown checks match same IP, or same deviceId + same country within window
+        Instant withinCooldown = base.minus(30, ChronoUnit.MINUTES);
+        assertTrue(repository.hasRecentAlertEmail("user-1", "185.10.20.30", null, "RU", withinCooldown));
+        assertTrue(repository.hasRecentAlertEmail("user-1", "185.10.20.99", devA, "RU", withinCooldown));
+        assertFalse(repository.hasRecentAlertEmail("user-1", "185.10.20.99", devA, "US", withinCooldown));
+        assertFalse(repository.hasRecentAlertEmail("user-1", "185.10.20.99", devB, "RU", withinCooldown));
+        assertFalse(repository.hasRecentAlertEmail("user-1", "185.10.20.30", devA, "RU", base.plus(1, ChronoUnit.MINUTES)));
+
+        // Deleting pre-MFA stub by user + timestamp + IP removes only matching PRE_MFA_ATTEMPT rows
+        LoginRecordEntity completedSameTime = inTxReturn(() -> repository.recordLogin(
+                "user-1",
+                base,
+                new GeoIpInfo("185.10.20.30", "AT", "Austria", 1114L, "uni-graz.at", "Universitaet Graz"),
+                null,
+                "Chrome/130",
+                false,
+                RiskFlags.NONE,
+                devA));
+        em.clear();
+
+        assertEquals(0, inTxReturn(() -> repository.deletePreMfaAttempt("user-2", base, "185.10.20.30")));
+        assertEquals(0, inTxReturn(() -> repository.deletePreMfaAttempt("user-1", base, "185.10.20.99")));
+        assertEquals(1, inTxReturn(() -> repository.deletePreMfaAttempt("user-1", base, "185.10.20.30")));
+        em.clear();
+
+        // Completed login at the exact same timestamp/IP is untouched; pre-MFA row is gone
+        assertEquals(1L, repository.countFiltered(LoginRecordFilter.builder().userId("user-1").build()));
+        assertEquals(0L, repository.countFiltered(LoginRecordFilter.builder()
+                .userId("user-1")
+                .riskFlagMask(RiskFlags.PRE_MFA_ATTEMPT)
+                .build()));
+        assertNotNull(completedSameTime.getId());
+    }
+
     private void inTx(Runnable work) {
         em.getTransaction().begin();
         try {

@@ -9,8 +9,6 @@ import org.b2code.geoip.GeoIpProvider;
 import org.b2code.loginhistory.RequestUserAgentHelper;
 import org.keycloak.authentication.AuthenticationFlowContext;
 import org.keycloak.device.DeviceRepresentationProvider;
-import org.keycloak.events.EventBuilder;
-import org.keycloak.events.EventType;
 import org.keycloak.models.AuthenticatorConfigModel;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.UserModel;
@@ -18,7 +16,6 @@ import org.keycloak.representations.account.DeviceRepresentation;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Objects;
 import java.util.stream.Collectors;
 
 @JBossLog
@@ -45,13 +42,6 @@ public final class LogAction {
 
         addGeoInfo(session, details, ip);
         addDeviceInfo(session, details);
-
-        EventBuilder event = context.getEvent().clone()
-                .event(EventType.SEND_VERIFY_EMAIL)
-                .user(user)
-                .ipAddress(ip);
-        details.forEach(event::detail);
-        event.success();
 
         String detailString = details.entrySet().stream()
                 .map(e -> e.getKey() + "=" + e.getValue())

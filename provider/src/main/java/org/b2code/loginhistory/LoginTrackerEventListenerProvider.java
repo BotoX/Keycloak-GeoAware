@@ -25,7 +25,8 @@ public class LoginTrackerEventListenerProvider implements EventListenerProvider 
             String userAgent,
             boolean emailSent,
             byte[] incomingDeviceId,
-            byte[] effectiveDeviceId
+            byte[] effectiveDeviceId,
+            List<PreMfaAttemptRecorder.Marker> preMfaMarkersToReplace
     ) {
     }
 
@@ -53,10 +54,12 @@ public class LoginTrackerEventListenerProvider implements EventListenerProvider 
     @Override
     public void onEvent(Event event) {
         if (EventType.LOGIN == event.getType()) {
+            PreMfaAttemptRecorder.markLoginCompleted(session);
             DeviceRepresentationProvider deviceProvider = session.getProvider(DeviceRepresentationProvider.class);
             DeviceRepresentation device = deviceProvider != null ? deviceProvider.deviceRepresentation() : null;
             String userAgent = RequestUserAgentHelper.extract(session);
             boolean emailSent = consumeEmailSentFlag(event);
+            List<PreMfaAttemptRecorder.Marker> preMfaMarkers = consumePreMfaMarkers();
             LoginHistoryProvider history = session.getProvider(LoginHistoryProvider.class);
             DeviceCookieHelper.CookieState cookieState = history != null
                     ? history.resolveOrIssueDeviceCookie(event)
@@ -67,7 +70,8 @@ public class LoginTrackerEventListenerProvider implements EventListenerProvider 
                     userAgent,
                     emailSent,
                     cookieState.incomingDeviceId(),
-                    cookieState.effectiveDeviceId()));
+                    cookieState.effectiveDeviceId(),
+                    preMfaMarkers));
         }
     }
 
@@ -84,6 +88,12 @@ public class LoginTrackerEventListenerProvider implements EventListenerProvider 
         return fromNote || fromEventDetail;
     }
 
+    private List<PreMfaAttemptRecorder.Marker> consumePreMfaMarkers() {
+        KeycloakContext context = session.getContext();
+        AuthenticationSessionModel authSession = context != null ? context.getAuthenticationSession() : null;
+        return PreMfaAttemptRecorder.consumeMarkersToReplace(session, authSession);
+    }
+
     private void trackLogin(PendingLogin pending) {
         try {
             session.getProvider(LoginHistoryProvider.class)
@@ -93,7 +103,8 @@ public class LoginTrackerEventListenerProvider implements EventListenerProvider 
                             pending.event(),
                             pending.emailSent(),
                             pending.incomingDeviceId(),
-                            pending.effectiveDeviceId());
+                            pending.effectiveDeviceId(),
+                            pending.preMfaMarkersToReplace());
         } catch (Exception e) {
             log.error("Failed to track login event", e);
         }

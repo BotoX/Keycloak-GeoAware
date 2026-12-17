@@ -12,11 +12,12 @@ public record UserLoginSummaryRepresentation(
         long hostingCount,
         long relayCount,
         long sharedDeviceCount,
+        long preMfaAttemptCount,
         List<String> countries
 ) {
     public static UserLoginSummaryRepresentation from(UserLoginSummary summary) {
         if (summary == null) {
-            return new UserLoginSummaryRepresentation(0L, 0L, 0L, 0L, 0L, 0L, 0L, List.of());
+            return new UserLoginSummaryRepresentation(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, List.of());
         }
         return new UserLoginSummaryRepresentation(
                 summary.totalLogins(),
@@ -26,6 +27,7 @@ public record UserLoginSummaryRepresentation(
                 summary.hostingCount(),
                 summary.relayCount(),
                 summary.sharedDeviceCount(),
+                summary.preMfaAttemptCount(),
                 summary.countries() != null ? summary.countries() : List.of()
         );
     }

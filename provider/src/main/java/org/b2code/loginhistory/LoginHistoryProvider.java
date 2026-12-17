@@ -1,14 +1,29 @@
 package org.b2code.loginhistory;
 
 import org.b2code.geoip.GeoIpInfo;
+import org.b2code.risk.ImpossibleTravelDetector;
 import org.keycloak.events.Event;
 import org.keycloak.provider.Provider;
 import org.keycloak.representations.account.DeviceRepresentation;
 
+import java.time.Instant;
+import java.util.List;
+
 public interface LoginHistoryProvider extends Provider {
 
     default void track(DeviceRepresentation device, String rawUserAgent, Event event, boolean emailSent) {
-        track(device, rawUserAgent, event, emailSent, null, null);
+        track(device, rawUserAgent, event, emailSent, null, null, List.of());
+    }
+
+    default void track(
+            DeviceRepresentation device,
+            String rawUserAgent,
+            Event event,
+            boolean emailSent,
+            byte[] incomingDeviceId,
+            byte[] effectiveDeviceId
+    ) {
+        track(device, rawUserAgent, event, emailSent, incomingDeviceId, effectiveDeviceId, List.of());
     }
 
     void track(
@@ -17,8 +32,40 @@ public interface LoginHistoryProvider extends Provider {
             Event event,
             boolean emailSent,
             byte[] incomingDeviceId,
-            byte[] effectiveDeviceId
+            byte[] effectiveDeviceId,
+            List<PreMfaAttemptRecorder.Marker> preMfaMarkersToReplace
     );
+
+    /**
+     * Checks whether an alert email was already recorded for {@code userId} within the last
+     * {@code cooldownMinutes} from the same IP address (or the same browser cookie in the same country).
+     */
+    default boolean hasRecentAlertEmail(
+            String userId,
+            String ipAddress,
+            byte[] deviceId,
+            String countryCode,
+            int cooldownMinutes
+    ) {
+        return false;
+    }
+
+    /**
+     * Persists a {@link org.b2code.risk.RiskFlags#PRE_MFA_ATTEMPT} record in an independent transaction
+     * when primary authentication succeeded and the flow paused for MFA or failed downstream.
+     * Returns the persisted record ID, or {@code null} if not stored.
+     */
+    default Long recordPreMfaAttempt(
+            String userId,
+            Instant timestamp,
+            GeoIpInfo geoIpInfo,
+            DeviceRepresentation device,
+            String rawUserAgent,
+            byte[] incomingDeviceId,
+            boolean emailSent
+    ) {
+        return null;
+    }
 
     default DeviceCookieHelper.CookieState resolveOrIssueDeviceCookie(Event event) {
         return DeviceCookieHelper.CookieState.NONE;
@@ -66,6 +113,15 @@ public interface LoginHistoryProvider extends Provider {
     }
 
     boolean isImpossibleTravel(int windowMinutes, boolean triggerOnVpn, boolean triggerOnHosting, boolean triggerOnRelay);
+
+    /**
+     * Evaluates physics- and context-based impossible travel for the current login attempt,
+     * returning the full {@link ImpossibleTravelDetector.DetectionResult} (previous country,
+     * distance, elapsed seconds, implied speed) for downstream actions/email templates.
+     */
+    default ImpossibleTravelDetector.DetectionResult evaluateImpossibleTravel(int windowMinutes) {
+        return ImpossibleTravelDetector.DetectionResult.NONE;
+    }
 
     GeoIpInfo getCurrentGeoIpInfo();
 }

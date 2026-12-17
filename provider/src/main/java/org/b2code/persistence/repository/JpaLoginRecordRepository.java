@@ -167,6 +167,106 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
     }
 
     @Override
+    public boolean hasRecentAlertEmail(
+            String userId,
+            String ipAddress,
+            byte[] deviceId,
+            String countryCode,
+            Instant since
+    ) {
+        if (userId == null || userId.isBlank() || since == null) {
+            return false;
+        }
+        String trimmedUserId = userId.trim();
+        String trimmedIp = ipAddress != null && !ipAddress.isBlank() ? ipAddress.trim() : null;
+        boolean hasDevice = deviceId != null && deviceId.length == 16;
+        String normalizedCountry = countryCode != null && !countryCode.isBlank()
+                ? countryCode.trim().toUpperCase(Locale.ROOT)
+                : null;
+        if (trimmedIp == null && !hasDevice) {
+            return false;
+        }
+
+        StringBuilder jpql = new StringBuilder(
+                "SELECT CASE WHEN EXISTS ("
+                        + "SELECT 1 FROM LoginRecordEntity r "
+                        + "WHERE r.userId = :userId "
+                        + "AND r.emailSent = true "
+                        + "AND r.time >= :since AND (");
+        boolean addedCondition = false;
+        if (trimmedIp != null) {
+            jpql.append("r.ipAddress = :ipAddress");
+            addedCondition = true;
+        }
+        if (hasDevice) {
+            if (addedCondition) {
+                jpql.append(" OR ");
+            }
+            if (normalizedCountry != null) {
+                jpql.append("(r.deviceId = :deviceId AND r.countryCode = :countryCode)");
+            } else {
+                jpql.append("r.deviceId = :deviceId");
+            }
+        }
+        jpql.append(")) THEN true ELSE false END");
+
+        TypedQuery<Boolean> query = em().createQuery(jpql.toString(), Boolean.class)
+                .setParameter("userId", trimmedUserId)
+                .setParameter("since", since)
+                .setHint(AvailableHints.HINT_READ_ONLY, true);
+        if (trimmedIp != null) {
+            query.setParameter("ipAddress", trimmedIp);
+        }
+        if (hasDevice) {
+            query.setParameter("deviceId", deviceId);
+            if (normalizedCountry != null) {
+                query.setParameter("countryCode", normalizedCountry);
+            }
+        }
+        return Boolean.TRUE.equals(query.getSingleResult());
+    }
+
+    @Override
+    public boolean deletePreMfaRecordById(Long recordId, String userId) {
+        if (recordId == null || userId == null || userId.isBlank()) {
+            return false;
+        }
+        List<Integer> preMfaValues = RiskFlags.matchingValuesForAnyBit(RiskFlags.PRE_MFA_ATTEMPT);
+        int deleted = em().createNativeQuery(
+                        "DELETE FROM geoaware_login WHERE ID = :id AND USER_ID = :userId AND RISK_FLAGS IN (:preMfaValues)")
+                .setParameter("id", recordId)
+                .setParameter("userId", userId.trim())
+                .setParameter("preMfaValues", preMfaValues)
+                .executeUpdate();
+        return deleted > 0;
+    }
+
+    @Override
+    public int deletePreMfaAttempt(String userId, Instant time, String ipAddress) {
+        if (userId == null || userId.isBlank() || time == null) {
+            return 0;
+        }
+        List<Integer> preMfaValues = RiskFlags.matchingValuesForAnyBit(RiskFlags.PRE_MFA_ATTEMPT);
+        String trimmedIp = ipAddress != null && !ipAddress.isBlank() ? ipAddress.trim() : null;
+        StringBuilder jpql = new StringBuilder(
+                "DELETE FROM LoginRecordEntity r "
+                        + "WHERE r.userId = :userId "
+                        + "AND r.time = :time "
+                        + "AND r.riskFlags IN (:preMfaValues)");
+        if (trimmedIp != null) {
+            jpql.append(" AND r.ipAddress = :ipAddress");
+        }
+        var query = em().createQuery(jpql.toString())
+                .setParameter("userId", userId.trim())
+                .setParameter("time", time)
+                .setParameter("preMfaValues", preMfaValues);
+        if (trimmedIp != null) {
+            query.setParameter("ipAddress", trimmedIp);
+        }
+        return query.executeUpdate();
+    }
+
+    @Override
     public boolean hasCountryBeenUsed(String userId, String countryCode) {
         return hasCountryBeenUsedSince(userId, countryCode, null);
     }
@@ -179,10 +279,17 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
         String trimmedUserId = userId.trim();
         String normalizedCountry = countryCode.trim().toUpperCase(Locale.ROOT);
         if (since == null) {
-            Boolean result = em()
-                    .createNamedQuery(LoginRecordEntity.Q_HAS_COUNTRY, Boolean.class)
+            Boolean result = em().createQuery(
+                            "SELECT CASE WHEN EXISTS ("
+                                    + "SELECT 1 FROM LoginRecordEntity r "
+                                    + "WHERE r.userId = :userId "
+                                    + "AND r.countryCode = :countryCode "
+                                    + "AND r.riskFlags IN :completedValues"
+                                    + ") THEN true ELSE false END",
+                            Boolean.class)
                     .setParameter("userId", trimmedUserId)
                     .setParameter("countryCode", normalizedCountry)
+                    .setParameter("completedValues", RiskFlags.COMPLETED_LOGIN_VALUES)
                     .setHint(AvailableHints.HINT_READ_ONLY, true)
                     .getSingleResult();
             return Boolean.TRUE.equals(result);
@@ -192,12 +299,14 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
                                 + "SELECT 1 FROM LoginRecordEntity r "
                                 + "WHERE r.userId = :userId "
                                 + "AND r.countryCode = :countryCode "
-                                + "AND r.time >= :since"
+                                + "AND r.time >= :since "
+                                + "AND r.riskFlags IN :completedValues"
                                 + ") THEN true ELSE false END",
                         Boolean.class)
                 .setParameter("userId", trimmedUserId)
                 .setParameter("countryCode", normalizedCountry)
                 .setParameter("since", since)
+                .setParameter("completedValues", RiskFlags.COMPLETED_LOGIN_VALUES)
                 .setHint(AvailableHints.HINT_READ_ONLY, true)
                 .getSingleResult();
         return Boolean.TRUE.equals(result);
@@ -289,9 +398,11 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
             return 0;
         }
         List<String> users = em().createQuery(
-                        "SELECT DISTINCT r.userId FROM LoginRecordEntity r WHERE r.deviceId = :deviceId",
+                        "SELECT DISTINCT r.userId FROM LoginRecordEntity r "
+                                + "WHERE r.deviceId = :deviceId AND r.riskFlags IN :completedValues",
                         String.class)
                 .setParameter("deviceId", deviceId)
+                .setParameter("completedValues", RiskFlags.COMPLETED_LOGIN_VALUES)
                 .setMaxResults(maxToCount)
                 .setHint(AvailableHints.HINT_READ_ONLY, true)
                 .getResultList();
@@ -316,9 +427,11 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
 
         int maxUserProbe = Math.max(threshold * 16, 128);
         List<String> existingList = em().createQuery(
-                        "SELECT DISTINCT r.userId FROM LoginRecordEntity r WHERE r.deviceId = :deviceId",
+                        "SELECT DISTINCT r.userId FROM LoginRecordEntity r "
+                                + "WHERE r.deviceId = :deviceId AND r.riskFlags IN :completedValues",
                         String.class)
                 .setParameter("deviceId", deviceId)
+                .setParameter("completedValues", RiskFlags.COMPLETED_LOGIN_VALUES)
                 .setMaxResults(maxUserProbe)
                 .setHint(AvailableHints.HINT_READ_ONLY, true)
                 .getResultList();
@@ -388,7 +501,9 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
         if (deviceId == null || deviceId.length != 16) {
             return 0;
         }
-        List<Integer> unsharedValues = RiskFlags.valuesWithoutBit(RiskFlags.SHARED_DEVICE);
+        List<Integer> unsharedValues = RiskFlags.valuesWithoutBit(RiskFlags.SHARED_DEVICE).stream()
+                .filter(v -> !RiskFlags.hasFlag(v, RiskFlags.PRE_MFA_ATTEMPT))
+                .toList();
         List<Object[]> rows = em().createQuery(
                         "SELECT r.id, r.riskFlags FROM LoginRecordEntity r "
                                 + "WHERE r.deviceId = :deviceId AND r.riskFlags IN :unsharedValues",
@@ -453,10 +568,12 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
                                     + "FROM LoginRecordEntity r "
                                     + "INNER JOIN UserEntity u ON u.id = r.userId "
                                     + "WHERE r.deviceId IN :deviceIds AND u.realmId = :realmId "
+                                    + "AND r.riskFlags IN :completedValues "
                                     + "GROUP BY r.deviceId",
                             Object[].class)
                     .setParameter("deviceIds", new ArrayList<>(uniqueByHex.values()))
                     .setParameter("realmId", realmId.trim())
+                    .setParameter("completedValues", RiskFlags.COMPLETED_LOGIN_VALUES)
                     .setHint(AvailableHints.HINT_READ_ONLY, true)
                     .getResultList();
 
@@ -476,10 +593,12 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
                         "SELECT DISTINCT r.deviceId, r.userId, u.federationLink "
                                 + "FROM LoginRecordEntity r "
                                 + "INNER JOIN UserEntity u ON u.id = r.userId "
-                                + "WHERE r.deviceId IN :deviceIds AND u.realmId = :realmId",
+                                + "WHERE r.deviceId IN :deviceIds AND u.realmId = :realmId "
+                                + "AND r.riskFlags IN :completedValues",
                         Object[].class)
                 .setParameter("deviceIds", new ArrayList<>(uniqueByHex.values()))
                 .setParameter("realmId", realmId.trim())
+                .setParameter("completedValues", RiskFlags.COMPLETED_LOGIN_VALUES)
                 .setHint(AvailableHints.HINT_READ_ONLY, true)
                 .getResultList();
 
@@ -589,10 +708,12 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
                                     + "FROM LoginRecordEntity r "
                                     + "INNER JOIN UserEntity u ON u.id = r.userId "
                                     + "WHERE r.deviceId IN :deviceIds AND u.realmId = :realmId "
+                                    + "AND r.riskFlags IN :completedValues "
                                     + "GROUP BY r.deviceId, r.userId, u.username, u.federationLink",
                             Object[].class)
                     .setParameter("deviceIds", chunk)
                     .setParameter("realmId", trimmedRealmId)
+                    .setParameter("completedValues", RiskFlags.COMPLETED_LOGIN_VALUES)
                     .setHint(AvailableHints.HINT_READ_ONLY, true)
                     .getResultList();
 
@@ -770,11 +891,13 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
                                 + "FROM LoginRecordEntity r "
                                 + "INNER JOIN UserEntity u ON u.id = r.userId "
                                 + "WHERE r.deviceId = :deviceId AND u.realmId = :realmId "
+                                + "AND r.riskFlags IN :completedValues "
                                 + "GROUP BY r.userId, u.username, u.federationLink "
                                 + "ORDER BY MAX(r.time) DESC",
                         Object[].class)
                 .setParameter("deviceId", deviceId)
                 .setParameter("realmId", trimmedRealmId)
+                .setParameter("completedValues", RiskFlags.COMPLETED_LOGIN_VALUES)
                 .setHint(AvailableHints.HINT_READ_ONLY, true)
                 .getResultList();
 
@@ -1167,6 +1290,7 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
         long hostingCount = 0L;
         long relayCount = 0L;
         long sharedDeviceCount = 0L;
+        long preMfaAttemptCount = 0L;
 
         for (Object[] row : buckets) {
             int flags = row[0] instanceof Number n ? n.intValue() : 0;
@@ -1191,14 +1315,19 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
             if (RiskFlags.hasFlag(flags, RiskFlags.SHARED_DEVICE)) {
                 sharedDeviceCount += count;
             }
+            if (RiskFlags.hasFlag(flags, RiskFlags.PRE_MFA_ATTEMPT)) {
+                preMfaAttemptCount += count;
+            }
         }
 
         List<String> countries = em().createQuery(
                         "SELECT r.countryCode FROM LoginRecordEntity r "
                                 + "WHERE r.userId = :userId AND r.countryCode IS NOT NULL "
+                                + "AND r.riskFlags IN :completedValues "
                                 + "GROUP BY r.countryCode ORDER BY COUNT(r) DESC, r.countryCode ASC",
                         String.class)
                 .setParameter("userId", trimmedUserId)
+                .setParameter("completedValues", RiskFlags.COMPLETED_LOGIN_VALUES)
                 .setHint(AvailableHints.HINT_READ_ONLY, true)
                 .getResultList();
 
@@ -1210,6 +1339,7 @@ public class JpaLoginRecordRepository implements LoginRecordRepository {
                 hostingCount,
                 relayCount,
                 sharedDeviceCount,
+                preMfaAttemptCount,
                 countries);
     }
 

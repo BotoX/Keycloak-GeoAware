@@ -8,11 +8,16 @@ import java.util.Locale;
 public class CountryResolver {
 
     public static String resolveName(String countryCode) {
+        return resolveName(countryCode, Locale.ENGLISH);
+    }
+
+    public static String resolveName(String countryCode, Locale locale) {
         if (countryCode == null || countryCode.isBlank()) {
             return null;
         }
         String normalized = countryCode.trim().toUpperCase(Locale.ROOT);
-        String display = Locale.of("", normalized).getDisplayCountry(Locale.ENGLISH);
+        Locale effectiveLocale = locale != null ? locale : Locale.ENGLISH;
+        String display = Locale.of("", normalized).getDisplayCountry(effectiveLocale);
         return display.isBlank() ? normalized : display;
     }
 }

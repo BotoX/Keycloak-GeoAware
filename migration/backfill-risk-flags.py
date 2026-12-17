@@ -48,6 +48,7 @@ FLAG_VPN = 1 << 1
 FLAG_HOSTING = 1 << 2
 FLAG_RELAY = 1 << 3
 FLAG_SHARED_DEVICE = 1 << 4
+FLAG_PRE_MFA_ATTEMPT = 1 << 5
 FLAG_ANY_SECURITY = FLAG_IMPOSSIBLE_TRAVEL | FLAG_VPN | FLAG_HOSTING | FLAG_RELAY
 
 EARTH_RADIUS_KM = 6371.0088
@@ -594,6 +595,8 @@ def format_risk_flags(flags: int) -> str:
         names.append("RELAY")
     if flags & FLAG_SHARED_DEVICE:
         names.append("SHARED_DEVICE")
+    if flags & FLAG_PRE_MFA_ATTEMPT:
+        names.append("PRE_MFA_ATTEMPT")
     return ",".join(names) if names else "NONE"
 
 
@@ -624,7 +627,7 @@ def load_shared_devices(
     if not person_attr and not ignored_attr and not ignore_local and not fed_tokens:
         q = (
             "SELECT LOWER(HEX(DEVICE_ID)) FROM geoaware_login "
-            "WHERE DEVICE_ID IS NOT NULL "
+            f"WHERE DEVICE_ID IS NOT NULL AND (RISK_FLAGS & {FLAG_PRE_MFA_ATTEMPT}) = 0 "
             f"GROUP BY DEVICE_ID HAVING COUNT(DISTINCT USER_ID) >= {effective_threshold}"
         )
         res = subprocess.run(
@@ -665,10 +668,11 @@ def load_shared_devices(
         "FROM geoaware_login r "
         "INNER JOIN ("
         "  SELECT DEVICE_ID FROM geoaware_login "
-        "  WHERE DEVICE_ID IS NOT NULL "
+        f"  WHERE DEVICE_ID IS NOT NULL AND (RISK_FLAGS & {FLAG_PRE_MFA_ATTEMPT}) = 0 "
         f"  GROUP BY DEVICE_ID HAVING COUNT(DISTINCT USER_ID) >= {effective_threshold}"
         ") c ON c.DEVICE_ID = r.DEVICE_ID "
         "LEFT JOIN USER_ENTITY u ON u.ID = r.USER_ID "
+        f"WHERE (r.RISK_FLAGS & {FLAG_PRE_MFA_ATTEMPT}) = 0 "
         "GROUP BY r.DEVICE_ID, r.USER_ID, u.FEDERATION_LINK"
     )
     cand_res = subprocess.run(
@@ -1048,6 +1052,7 @@ def main(argv: list[str] | None = None) -> int:
     count_hosting = 0
     count_relay = 0
     count_shared_device = 0
+    count_pre_mfa = 0
     jump_pairs: collections.Counter[str] = collections.Counter()
     jump_users: collections.Counter[str] = collections.Counter()
     jump_asns: collections.Counter[int] = collections.Counter()
@@ -1086,8 +1091,11 @@ def main(argv: list[str] | None = None) -> int:
             earliest_clean_asn_ts.clear()
             earliest_clean_device_ts.clear()
 
+        is_pre_mfa = bool(existing_flags & FLAG_PRE_MFA_ATTEMPT)
         trusted, trusted_vpn, relay, vpn, hosting = classify(ip_str, asn_val)
-        flags = FLAG_NONE
+        flags = FLAG_PRE_MFA_ATTEMPT if is_pre_mfa else FLAG_NONE
+        if is_pre_mfa:
+            count_pre_mfa += 1
         if vpn:
             flags |= FLAG_VPN
             count_vpn += 1
@@ -1098,7 +1106,7 @@ def main(argv: list[str] | None = None) -> int:
             flags |= FLAG_RELAY
             count_relay += 1
 
-        is_shared_dev = bool(device_id) and device_id in shared_devices
+        is_shared_dev = (not is_pre_mfa) and bool(device_id) and device_id in shared_devices
         if is_shared_dev:
             flags |= FLAG_SHARED_DEVICE
             count_shared_device += 1
@@ -1146,11 +1154,12 @@ def main(argv: list[str] | None = None) -> int:
                         f"familiarAsn={'yes' if familiar_asn else 'no'}) "
                         f"flags={format_risk_flags(flags)} ip={ip_str} asn=AS{asn_val}"
                     )
-            recent_valid.append((ts, cc, ua_id, device_id))
+            if not is_pre_mfa:
+                recent_valid.append((ts, cc, ua_id, device_id))
 
-        # Track earliest clean (no security flags) login per country / (ASN, country),
+        # Track earliest clean (no security flags) completed login per country / (ASN, country),
         # and strictly non-shared clean login (flags == 0) per personal device_id for familiarity
-        if (flags & FLAG_ANY_SECURITY) == 0:
+        if not is_pre_mfa and (flags & FLAG_ANY_SECURITY) == 0:
             if cc:
                 if cc not in earliest_clean_ts:
                     earliest_clean_ts[cc] = ts
@@ -1208,6 +1217,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  HOSTING          : {count_hosting:,}")
     print(f"  RELAY            : {count_relay:,}")
     print(f"  SHARED_DEVICE    : {count_shared_device:,}")
+    if count_pre_mfa:
+        print(f"  PRE_MFA_ATTEMPT  : {count_pre_mfa:,}")
 
     if jump_pairs:
         print("\nTop impossible-travel country pairs:")

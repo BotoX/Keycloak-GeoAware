@@ -823,6 +823,7 @@ const RISK_FLAG_LABELS = {
   HOSTING: "Hosting / VPS",
   RELAY: "Privacy relay",
   SHARED_DEVICE: "Shared device",
+  PRE_MFA_ATTEMPT: "Pre-MFA attempt",
 };
 
 const KC_EVENT_MATCH_WINDOW_MS = 3000;
@@ -904,6 +905,11 @@ function formatRiskBadge(flagName, includeShared = false) {
         style: "cursor: default;",
         title: "Browser used by multiple distinct people",
       }, "Shared device");
+    case "PRE_MFA_ATTEMPT":
+      return h("span", {
+        className: "ga-badge ga-badge-warning",
+        title: "Pre-MFA attempt — password verified, but MFA/login did not complete",
+      }, "Pre-MFA attempt");
     default:
       return null;
   }
@@ -1272,6 +1278,12 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
         const targetId = this._sharedDevices[0].deviceId;
         this._sharedExpandedIds.add(targetId);
         this._fetchSharedDeviceUsers(targetId, true);
+      } else {
+        for (const dev of this._sharedDevices) {
+          if (dev.deviceId && this._sharedExpandedIds.has(dev.deviceId) && !this._sharedUsersCache.has(dev.deviceId)) {
+            this._fetchSharedDeviceUsers(dev.deviceId, true);
+          }
+        }
       }
     } catch (err) {
       if (seq !== this._sharedSeq) return;
@@ -1442,6 +1454,12 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
       this._hasMore = typeof data.hasMore === "boolean"
         ? data.hasMore
         : (typeof this._total === "number" ? this._first + this._items.length < this._total : false);
+
+      for (const item of this._items) {
+        if (item && item.id != null && this._expandedIds.has(item.id) && !this._eventsCache.has(item.id)) {
+          this._fetchMatchingKeycloakEvents(item);
+        }
+      }
     } catch (err) {
       if (seq !== this._requestSeq) return;
       this._error = err?.message || "Failed to load GeoAware login records.";
@@ -1596,8 +1614,9 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
     this._eventsCache.set(cacheKey, { status: "loading", events: [], error: null });
 
     try {
+      const isPreMfa = Array.isArray(item.riskFlagNames) && item.riskFlagNames.includes("PRE_MFA_ATTEMPT");
       const params = new URLSearchParams();
-      params.set("type", "LOGIN");
+      params.set("type", isPreMfa ? "LOGIN_ERROR" : "LOGIN");
       params.set("user", targetUserId);
       params.set("max", "10");
       params.set("direction", "desc");
@@ -1605,8 +1624,13 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
         params.set("ipAddress", item.ipAddress);
       }
       if (typeof item.timestamp === "number" && item.timestamp > 0) {
-        params.set("dateFrom", String(Math.max(0, item.timestamp - KC_EVENT_MATCH_WINDOW_MS)));
-        params.set("dateTo", String(item.timestamp + KC_EVENT_MATCH_WINDOW_MS));
+        if (isPreMfa) {
+          params.set("dateFrom", String(Math.max(0, item.timestamp - 5000)));
+          params.set("dateTo", String(item.timestamp + 300000));
+        } else {
+          params.set("dateFrom", String(Math.max(0, item.timestamp - KC_EVENT_MATCH_WINDOW_MS)));
+          params.set("dateTo", String(item.timestamp + KC_EVENT_MATCH_WINDOW_MS));
+        }
       }
 
       const url = `${this._adminBaseUrl}/admin/realms/${encodeURIComponent(this._realm)}/events?${params.toString()}`;
@@ -1678,8 +1702,9 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
         : null
     );
 
+    const isPreMfa = Array.isArray(item.riskFlagNames) && item.riskFlagNames.includes("PRE_MFA_ATTEMPT");
     const header = h("div", { className: "ga-kc-events-header" },
-      h("span", {}, "Matching Keycloak LOGIN event(s)"),
+      h("span", {}, isPreMfa ? "Matching Keycloak LOGIN_ERROR event(s)" : "Matching Keycloak LOGIN event(s)"),
       links
     );
 
@@ -1700,7 +1725,11 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
     if (entry.events.length === 0) {
       return h("div", { className: "ga-kc-events" },
         header,
-        h("div", { className: "ga-muted" }, "No matching Keycloak LOGIN event found (±3s window — events may have expired or been cleared).")
+        h("div", { className: "ga-muted" },
+          isPreMfa
+            ? "No matching Keycloak LOGIN_ERROR event found (-5s / +5m window — user likely abandoned the MFA prompt or events expired)."
+            : "No matching Keycloak LOGIN event found (±3s window — events may have expired or been cleared)."
+        )
       );
     }
 
@@ -1709,6 +1738,7 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
       const detailsEntries = ev.details && typeof ev.details === "object" ? Object.entries(ev.details) : [];
       return h("div", { className: "ga-kc-event-card" },
         h("div", { className: "ga-kc-event-meta" },
+          ev.error ? h("span", {}, h("strong", {}, "Error: "), h("span", { className: "ga-badge ga-badge-danger" }, ev.error)) : null,
           h("span", {}, h("strong", {}, "Client: "), h("span", { className: "ga-mono" }, ev.clientId || "—")),
           h("span", {}, h("strong", {}, "Time: "), evTime),
           ev.sessionId ? h("span", {}, h("strong", {}, "Session: "), h("span", { className: "ga-mono" }, ev.sessionId)) : null,
@@ -1813,6 +1843,15 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
             title: "Filter logins from shared browsers",
             onClick: () => this._setQuickFilter("riskFlag", "SHARED_DEVICE"),
           }, `${s.sharedDeviceCount} Shared device`)
+        : null,
+      s.preMfaAttemptCount > 0
+        ? h("button", {
+            type: "button",
+            className: "ga-badge ga-badge-warning",
+            style: "cursor: pointer;",
+            title: "Filter pre-MFA attempts (password verified, MFA/login not completed)",
+            onClick: () => this._setQuickFilter("riskFlag", "PRE_MFA_ATTEMPT"),
+          }, `${s.preMfaAttemptCount} Pre-MFA attempt${s.preMfaAttemptCount === 1 ? "" : "s"}`)
         : null
     );
   }
@@ -1855,6 +1894,7 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
     const isVpn = this._filters.riskFlag === "VPN";
     const isHosting = this._filters.riskFlag === "HOSTING";
     const isShared = this._filters.riskFlag === "SHARED_DEVICE";
+    const isPreMfa = this._filters.riskFlag === "PRE_MFA_ATTEMPT";
     const isAnyRisk = this._filters.riskFlag === "ANY";
 
     return h("div", { className: "ga-quick-bar" },
@@ -1890,6 +1930,12 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
         title: "Filter logins from browsers shared by multiple distinct people",
         onClick: () => this._setQuickFilter("riskFlag", "SHARED_DEVICE"),
       }, "Shared device"),
+      h("button", {
+        type: "button",
+        className: `ga-quick-pill${isPreMfa ? " ga-active-warning" : ""}`,
+        title: "Filter pre-MFA attempts (password verified, login blocked or abandoned before MFA completed)",
+        onClick: () => this._setQuickFilter("riskFlag", "PRE_MFA_ATTEMPT"),
+      }, "Pre-MFA attempt"),
       h("button", {
         type: "button",
         className: `ga-quick-pill${isAnyRisk ? " ga-active" : ""}`,
@@ -2667,6 +2713,7 @@ class GeoAwareLoginsBaseElement extends HTMLElement {
           ["HOSTING", "Hosting / VPS"],
           ["RELAY", "Privacy relay"],
           ["SHARED_DEVICE", "Shared device"],
+          ["PRE_MFA_ATTEMPT", "Pre-MFA attempt"],
         ].map(([val, label]) => {
           const opt = h("option", { value: val }, label);
           if (this._draftFilters.riskFlag === val) opt.selected = true;

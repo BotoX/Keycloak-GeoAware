@@ -33,6 +33,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicReference;
 
 @JBossLog
 public class JpaLoginHistoryProvider implements LoginHistoryProvider {
@@ -88,7 +89,8 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
             Event event,
             boolean emailSent,
             byte[] incomingDeviceId,
-            byte[] effectiveDeviceId
+            byte[] effectiveDeviceId,
+            List<PreMfaAttemptRecorder.Marker> preMfaMarkersToReplace
     ) {
         if (event == null || event.getUserId() == null) {
             return;
@@ -108,6 +110,8 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
         byte[] normalizedEffectiveId = (effectiveDeviceId != null && effectiveDeviceId.length == DeviceCookieHelper.DEVICE_ID_BYTES)
                 ? effectiveDeviceId
                 : null;
+        List<PreMfaAttemptRecorder.Marker> markersToReplace =
+                preMfaMarkersToReplace != null ? preMfaMarkersToReplace : List.of();
 
         RealmModel outerRealm = session.getContext() != null ? session.getContext().getRealm() : null;
         SharedDevicePolicy.ResolvedIgnoredFederations preResolvedIgnored =
@@ -206,6 +210,13 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
                             emailSent,
                             riskFlags,
                             normalizedEffectiveId);
+
+                    for (PreMfaAttemptRecorder.Marker marker : markersToReplace) {
+                        if (marker != null) {
+                            txRepo.deletePreMfaAttempt(event.getUserId(), marker.timestamp(), marker.ipAddress());
+                        }
+                    }
+
                     log.debugf("Tracked login for user %s from %s (%s, emailSent=%s, riskFlags=%d)",
                             event.getUserId(), geoIpInfo.ip(), geoIpInfo.countryCode(), emailSent, riskFlags);
                 });
@@ -219,6 +230,124 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
                 throw e;
             }
         }
+    }
+
+    @Override
+    public boolean hasRecentAlertEmail(
+            String userId,
+            String ipAddress,
+            byte[] deviceId,
+            String countryCode,
+            int cooldownMinutes
+    ) {
+        if (userId == null || userId.isBlank() || cooldownMinutes <= 0 || loginRecordRepository == null) {
+            return false;
+        }
+        Instant since = Instant.ofEpochMilli(Time.currentTimeMillis()).minus(Duration.ofMinutes(cooldownMinutes));
+        return loginRecordRepository.hasRecentAlertEmail(userId, ipAddress, deviceId, countryCode, since);
+    }
+
+    @Override
+    public Long recordPreMfaAttempt(
+            String userId,
+            Instant timestamp,
+            GeoIpInfo geoIpInfo,
+            DeviceRepresentation device,
+            String rawUserAgent,
+            byte[] incomingDeviceId,
+            boolean emailSent
+    ) {
+        if (userId == null || userId.isBlank() || geoIpInfo == null) {
+            return null;
+        }
+        Instant effectiveTime = timestamp != null
+                ? Instant.ofEpochSecond(timestamp.getEpochSecond())
+                : Instant.ofEpochSecond(Time.currentTimeMillis() / 1000L);
+        NetworkClassification classification = networkIntelProvider != null
+                ? networkIntelProvider.classify(geoIpInfo)
+                : NetworkClassification.NONE;
+        int baseRiskFlags = classification.toRiskFlags() | RiskFlags.PRE_MFA_ATTEMPT;
+        ImpossibleTravelPolicy basePolicy = networkIntelProvider != null
+                ? networkIntelProvider.getImpossibleTravelPolicy()
+                : ImpossibleTravelPolicy.DEFAULT;
+        byte[] normalizedIncomingId = (incomingDeviceId != null && incomingDeviceId.length == DeviceCookieHelper.DEVICE_ID_BYTES)
+                ? incomingDeviceId
+                : null;
+
+        AtomicReference<Long> persistedId = new AtomicReference<>();
+        for (int attempt = 1; attempt <= MAX_RECORD_ATTEMPTS; attempt++) {
+            try {
+                KeycloakModelUtils.runJobInTransaction(session.getKeycloakSessionFactory(), txSession -> {
+                    LoginRecordRepository txRepo = txSession.getProvider(LoginRecordRepository.class);
+                    NetworkIntelProvider txIntel = txSession.getProvider(NetworkIntelProvider.class);
+                    NetworkIntelProvider effectiveIntel = txIntel != null ? txIntel : networkIntelProvider;
+                    ImpossibleTravelPolicy policy = effectiveIntel != null
+                            ? effectiveIntel.getImpossibleTravelPolicy()
+                            : basePolicy;
+                    int riskFlags = baseRiskFlags;
+
+                    DeviceFingerprint currentDevice = DeviceFingerprint.from(
+                            rawUserAgent, device, normalizedIncomingId, false);
+                    Instant lookbackStart = effectiveTime.minus(Duration.ofMinutes(Math.max(1, policy.maxLookbackMinutes())));
+                    List<LoginRecordEntity> recent = txRepo.findRecentLogins(
+                            userId, lookbackStart, RECENT_LOGINS_LOOKBACK_LIMIT);
+                    ImpossibleTravelDetector.DetectionResult travel = ImpossibleTravelDetector.evaluate(
+                            geoIpInfo,
+                            effectiveTime,
+                            classification,
+                            currentDevice,
+                            recent,
+                            effectiveIntel,
+                            policy.withSuppressOnVpn(true),
+                            country -> policy.familiarCountryMinAgeHours() > 0 && txRepo.hasCleanCountryHistoryBefore(
+                                    userId,
+                                    country,
+                                    effectiveTime.minus(Duration.ofHours(policy.familiarCountryMinAgeHours()))
+                            ),
+                            (asn, country) -> policy.familiarCountryMinAgeHours() > 0 && txRepo.hasCleanAsnHistoryBefore(
+                                    userId,
+                                    asn,
+                                    country,
+                                    effectiveTime.minus(Duration.ofHours(policy.familiarCountryMinAgeHours()))
+                            ),
+                            () -> currentDevice.hasPersonalDeviceId()
+                                    && policy.familiarCountryMinAgeHours() > 0
+                                    && txRepo.hasCleanDeviceHistoryBefore(
+                                            userId,
+                                            normalizedIncomingId,
+                                            effectiveTime.minus(Duration.ofHours(policy.familiarCountryMinAgeHours()))
+                                    )
+                    );
+                    if (travel.impossibleTravel()) {
+                        riskFlags |= RiskFlags.IMPOSSIBLE_TRAVEL;
+                    }
+
+                    LoginRecordEntity saved = txRepo.recordLogin(
+                            userId,
+                            effectiveTime,
+                            geoIpInfo,
+                            device,
+                            rawUserAgent,
+                            emailSent,
+                            riskFlags,
+                            normalizedIncomingId);
+                    if (saved != null) {
+                        persistedId.set(saved.getId());
+                    }
+                    log.debugf("Recorded pre-MFA attempt for user %s from %s (%s, emailSent=%s, riskFlags=%d, id=%s)",
+                            userId, geoIpInfo.ip(), geoIpInfo.countryCode(), emailSent, riskFlags, persistedId.get());
+                });
+                return persistedId.get();
+            } catch (RuntimeException e) {
+                if (attempt < MAX_RECORD_ATTEMPTS && isRetryableConcurrencyError(e)) {
+                    log.debugf("Concurrent lookup insert while recording pre-MFA attempt for user %s (attempt %d/%d), retrying",
+                            userId, attempt, MAX_RECORD_ATTEMPTS);
+                    continue;
+                }
+                throw e;
+            }
+        }
+        return null;
     }
 
     static boolean isRetryableConcurrencyError(Throwable throwable) {
@@ -351,6 +480,27 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
             return true;
         }
 
+        return evaluateImpossibleTravel(windowMinutes).impossibleTravel();
+    }
+
+    @Override
+    public ImpossibleTravelDetector.DetectionResult evaluateImpossibleTravel(int windowMinutes) {
+        String userId = getAuthenticatedUserId();
+        if (userId == null) {
+            return ImpossibleTravelDetector.DetectionResult.NONE;
+        }
+        GeoIpInfo geoIpInfo = getCurrentGeoIpInfo();
+        if (geoIpInfo == null) {
+            return ImpossibleTravelDetector.DetectionResult.NONE;
+        }
+        NetworkClassification classification = networkIntelProvider != null
+                ? networkIntelProvider.classify(geoIpInfo)
+                : NetworkClassification.NONE;
+
+        if (classification.trustedVpn() || classification.relay()) {
+            return ImpossibleTravelDetector.DetectionResult.NONE;
+        }
+
         ImpossibleTravelPolicy basePolicy = networkIntelProvider != null
                 ? networkIntelProvider.getImpossibleTravelPolicy()
                 : ImpossibleTravelPolicy.DEFAULT;
@@ -368,7 +518,7 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
         Instant now = Instant.ofEpochMilli(Time.currentTimeMillis());
         List<LoginRecordEntity> recent = loginRecordRepository.findRecentLogins(
                 userId, now.minus(Duration.ofMinutes(Math.max(1, policy.maxLookbackMinutes()))), RECENT_LOGINS_LOOKBACK_LIMIT);
-        ImpossibleTravelDetector.DetectionResult result = ImpossibleTravelDetector.evaluate(
+        return ImpossibleTravelDetector.evaluate(
                 geoIpInfo,
                 now,
                 classification,
@@ -395,7 +545,6 @@ public class JpaLoginHistoryProvider implements LoginHistoryProvider {
                                 now.minus(Duration.ofHours(policy.familiarCountryMinAgeHours()))
                         )
         );
-        return result.impossibleTravel();
     }
 
     @Override

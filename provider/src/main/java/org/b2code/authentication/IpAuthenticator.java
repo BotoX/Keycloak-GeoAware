@@ -4,12 +4,19 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.jbosslog.JBossLog;
 import org.b2code.geoip.GeoIpInfo;
 import org.b2code.geoip.GeoIpProvider;
+import org.b2code.loginhistory.DeviceCookieHelper;
 import org.b2code.loginhistory.LoginHistoryProvider;
+import org.b2code.loginhistory.PreMfaAttemptRecorder;
+import org.b2code.loginhistory.RequestUserAgentHelper;
 import org.b2code.mail.EmailHelper;
+import org.b2code.risk.ImpossibleTravelDetector;
+import org.b2code.risk.NetworkClassification;
+import org.b2code.risk.NetworkIntelProvider;
 import org.keycloak.authentication.AuthenticationFlowContext;
 import org.keycloak.authentication.Authenticator;
 import org.keycloak.device.DeviceRepresentationProvider;
 import org.keycloak.models.AuthenticatorConfigModel;
+import org.keycloak.models.ClientModel;
 import org.keycloak.models.Constants;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
@@ -35,10 +42,13 @@ public class IpAuthenticator implements Authenticator {
     public static final String LOG_LABEL_CONFIG_KEY = "logLabel";
     public static final String EMAIL_TEMPLATE_CONFIG_KEY = "emailTemplate";
     public static final String EMAIL_SUBJECT_KEY_CONFIG_KEY = "emailSubjectKey";
+    public static final String EMAIL_COOLDOWN_MINUTES_CONFIG_KEY = "emailCooldownMinutes";
+    public static final String RECORD_PRE_MFA_ATTEMPT_CONFIG_KEY = "recordPreMfaAttempt";
 
     public static final String ACTION_LOG = LogAction.LABEL;
     public static final String ACTION_SEND_EMAIL = "Notification email (IP)";
 
+    public static final int DEFAULT_EMAIL_COOLDOWN_MINUTES = 60;
     public static final String DEFAULT_LOG_LABEL = "Flow condition";
     public static final String EMAIL_SENT_AUTH_NOTE = "geoaware.email_sent";
     public static final String EVENT_DETAIL_EMAIL_SENT = "geoaware_email_sent";
@@ -78,34 +88,123 @@ public class IpAuthenticator implements Authenticator {
 
     private void sendWarningEmail(AuthenticationFlowContext context, Map<String, String> cfg) {
         String ip = context.getConnection().getRemoteAddr();
-        GeoIpInfo geoIpInfo = session.getProvider(GeoIpProvider.class).getIpInfo(ip);
+        GeoIpProvider geoIpProvider = session.getProvider(GeoIpProvider.class);
+        GeoIpInfo geoIpInfo = geoIpProvider != null ? geoIpProvider.getIpInfo(ip) : null;
         DeviceRepresentationProvider deviceProvider = session.getProvider(DeviceRepresentationProvider.class);
         DeviceRepresentation device = deviceProvider != null ? deviceProvider.deviceRepresentation() : null;
+        String rawUserAgent = RequestUserAgentHelper.extract(session);
+        byte[] incomingDeviceId = DeviceCookieHelper.readDeviceId(session);
 
         LoginHistoryProvider loginHistory = session.getProvider(LoginHistoryProvider.class);
+        UserModel user = context.getUser();
+        AuthenticationSessionModel authSession = context.getAuthenticationSession();
+
+        int cooldownMinutes = parseCooldownMinutes(cfg.get(EMAIL_COOLDOWN_MINUTES_CONFIG_KEY));
+        String countryCode = geoIpInfo != null ? geoIpInfo.countryCode() : null;
+        if (cooldownMinutes > 0 && user != null
+                && (PreMfaAttemptRecorder.isEmailSentInCurrentRequest(session)
+                        || (loginHistory != null && loginHistory.hasRecentAlertEmail(
+                                user.getId(), ip, incomingDeviceId, countryCode, cooldownMinutes)))) {
+            log.debugf("Suppressing duplicate GeoAware alert email for user %s from %s (%s) within %d-minute cooldown",
+                    user.getId(), ip, countryCode, cooldownMinutes);
+            return;
+        }
+
         int retentionDays = loginHistory != null ? loginHistory.getRetentionDays() : 30;
-        int lookbackDays = resolveEffectiveLookbackDays(context.getAuthenticationSession(), retentionDays);
+        int lookbackDays = resolveEffectiveLookbackDays(authSession, retentionDays);
+        NetworkIntelProvider networkIntel = session.getProvider(NetworkIntelProvider.class);
+        NetworkClassification networkClassification = networkIntel != null && geoIpInfo != null
+                ? networkIntel.classify(geoIpInfo)
+                : NetworkClassification.NONE;
+        ImpossibleTravelDetector.DetectionResult travelResult = resolveTravelResult(authSession, loginHistory);
+
+        ClientModel client = authSession != null ? authSession.getClient() : null;
+        String clientId = client != null ? client.getClientId() : null;
+        String clientName = client != null && client.getName() != null && !client.getName().isBlank()
+                ? client.getName()
+                : clientId;
+
         String subjectKey = cfg.get(EMAIL_SUBJECT_KEY_CONFIG_KEY);
         String templateName = cfg.get(EMAIL_TEMPLATE_CONFIG_KEY);
+        EmailHelper.AlertContext alertContext = new EmailHelper.AlertContext(
+                retentionDays,
+                lookbackDays,
+                networkClassification,
+                travelResult,
+                clientId,
+                clientName);
 
         boolean sent = EmailHelper.sendNewIpEmail(
                 geoIpInfo,
                 device,
                 session,
-                context.getUser(),
+                user,
                 context.getRealm(),
                 subjectKey,
                 templateName,
-                retentionDays,
-                lookbackDays);
+                alertContext);
         if (sent) {
-            if (context.getAuthenticationSession() != null) {
-                context.getAuthenticationSession().setAuthNote(EMAIL_SENT_AUTH_NOTE, "true");
+            if (authSession != null) {
+                authSession.setAuthNote(EMAIL_SENT_AUTH_NOTE, "true");
             }
             if (context.getEvent() != null) {
                 context.getEvent().detail(EVENT_DETAIL_EMAIL_SENT, "true");
             }
+            if (isRecordPreMfaAttemptEnabled(cfg) && user != null) {
+                PreMfaAttemptRecorder.recordDeferred(
+                        session,
+                        user,
+                        authSession,
+                        geoIpInfo,
+                        device,
+                        rawUserAgent,
+                        incomingDeviceId,
+                        true);
+            } else {
+                PreMfaAttemptRecorder.markEmailSentIfPending(session);
+            }
         }
+    }
+
+    private static ImpossibleTravelDetector.DetectionResult resolveTravelResult(
+            AuthenticationSessionModel authSession,
+            LoginHistoryProvider loginHistory
+    ) {
+        ImpossibleTravelDetector.DetectionResult fromNotes =
+                ImpossibleTravelConditionalAuthenticator.readTravelNotes(authSession);
+        if (fromNotes.impossibleTravel()) {
+            return fromNotes;
+        }
+        if (loginHistory != null) {
+            try {
+                ImpossibleTravelDetector.DetectionResult evaluated = loginHistory.evaluateImpossibleTravel(0);
+                if (evaluated != null && evaluated.impossibleTravel()) {
+                    return evaluated;
+                }
+            } catch (Exception e) {
+                log.debug("Could not evaluate impossible travel details for email template", e);
+            }
+        }
+        return ImpossibleTravelDetector.DetectionResult.NONE;
+    }
+
+    static int parseCooldownMinutes(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_EMAIL_COOLDOWN_MINUTES;
+        }
+        try {
+            return Math.max(0, Integer.parseInt(raw.trim()));
+        } catch (NumberFormatException e) {
+            return DEFAULT_EMAIL_COOLDOWN_MINUTES;
+        }
+    }
+
+    static boolean isRecordPreMfaAttemptEnabled(Map<String, String> cfg) {
+        String raw = cfg != null ? cfg.get(RECORD_PRE_MFA_ATTEMPT_CONFIG_KEY) : null;
+        if (raw == null || raw.isBlank()) {
+            return true;
+        }
+        return Boolean.parseBoolean(raw.trim());
     }
 
     private static String resolveLogLabel(Map<String, String> cfg, AuthenticatorConfigModel configModel) {
